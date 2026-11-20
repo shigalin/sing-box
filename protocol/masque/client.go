@@ -77,6 +77,16 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			version = 2
 		}
 	}
+	tlsOptions := common.PtrValueOrDefault(options.TLS)
+	allowsHTTP1 := !tlsOptions.Enabled || len(tlsOptions.ALPN) == 0 || slices.Contains(tlsOptions.ALPN, "http/1.1")
+	if version == 2 && (options.DisableVersionFallback || !allowsHTTP1) {
+		if err := http.CheckHTTP2ExtendedConnect(); err != nil {
+			if !options.DisableVersionFallback {
+				return nil, E.Cause(err, "TLS ALPN does not allow HTTP/1.1 fallback")
+			}
+			return nil, err
+		}
+	}
 	if http2Options.KeepAlivePeriod == 0 {
 		http2Options.KeepAlivePeriod = badoption.Duration(defaultKeepAlivePeriod)
 	}
@@ -107,7 +117,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			}
 		}
 	}
-	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), options.DomainResolver, http.ClientOptions{
+	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, tlsOptions, options.DomainResolver, http.ClientOptions{
 		Authority:              authority,
 		Username:               options.Username,
 		Password:               options.Password,

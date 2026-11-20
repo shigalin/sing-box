@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/sagernet/sing-box/common/badhttp"
@@ -22,6 +23,14 @@ import (
 )
 
 const http2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+// The native HTTP/2 server reads this setting once during Go's initialization.
+var http2ServerExtendedConnectOptIn = strings.Contains(os.Getenv("GODEBUG"), "http2xconnect=1")
+
+// HTTP2ExtendedConnectServerAvailable reports support for accepting extended CONNECT.
+func HTTP2ExtendedConnectServerAvailable() bool {
+	return extendedConnectAvailable || http2ServerExtendedConnectOptIn
+}
 
 func (r *Reader) isHTTP2Preface() (bool, error) {
 	head, err := r.Peek(3)
