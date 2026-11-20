@@ -4,7 +4,11 @@ import (
 	std_bufio "bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"io"
 	"net"
@@ -14,13 +18,16 @@ import (
 	"net/netip"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
@@ -349,6 +356,166 @@ func TestHTTPForwardConnect(t *testing.T) {
 	response.Body.Close()
 	require.NoError(t, err)
 	require.Equal(t, "secure", string(body))
+}
+
+func TestHTTPForwardHTTPSRejectsUntrustedOrigin(t *testing.T) {
+	startForwardProxy(t)
+	var clientHellos atomic.Int32
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		io.WriteString(writer, "secure")
+	}))
+	defer origin.Close()
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	now := time.Now()
+	certificate := &x509.Certificate{
+		SerialNumber: randomSerialNumber(t),
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		IPAddresses:  []net.IP{origin.Listener.Addr().(*net.TCPAddr).IP},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, &privateKey.PublicKey, privateKey)
+	require.NoError(t, err)
+	origin.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privateKey}},
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			clientHellos.Add(1)
+			return nil, nil
+		},
+	}
+	origin.StartTLS()
+
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(clientPort))), 5*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	request, err := http.NewRequest(http.MethodGet, origin.URL, nil)
+	require.NoError(t, err)
+	request.Close = true
+	// WriteProxy sends absolute form instead of tunneling the HTTPS request via CONNECT.
+	require.NoError(t, request.WriteProxy(conn))
+	response, err := http.ReadResponse(std_bufio.NewReader(conn), request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusBadGateway, response.StatusCode)
+	require.Equal(t, int32(1), clientHellos.Load())
+}
+
+func TestHTTPForwardHTTPSCertificateStore(t *testing.T) {
+	const originName = "forward-origin.test"
+	caPath, certPath, keyPath := createSelfSignedCertificate(t, originName)
+	otherCAPath, _, _ := createSelfSignedCertificate(t, "replacement.test")
+	certificate, err := tls.LoadX509KeyPair(certPath, keyPath)
+	require.NoError(t, err)
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		io.WriteString(writer, request.TLS.ServerName)
+	}))
+	origin.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
+	origin.StartTLS()
+	defer origin.Close()
+	originAddr := origin.Listener.Addr().(*net.TCPAddr)
+	originPort := uint16(originAddr.Port)
+
+	// Use a fresh box registry so the trust store is local to this test.
+	instance, err := box.New(box.Options{
+		Context: include.Context(context.Background()),
+		Options: option.Options{
+			Log: &option.LogOptions{Level: "warning"},
+			Certificate: &option.CertificateOptions{
+				Store:           C.CertificateStoreNone,
+				CertificatePath: []string{caPath},
+			},
+			Inbounds: []option.Inbound{{
+				Type: C.TypeHTTP,
+				Tag:  "https-forward",
+				Options: &option.HTTPInboundOptions{
+					ListenOptions: option.ListenOptions{
+						Listen:     common.Ptr(badoption.Addr(localIP)),
+						ListenPort: serverPort,
+					},
+					Version: []int{1},
+				},
+			}},
+			Outbounds: []option.Outbound{
+				{Type: C.TypeBlock, Tag: "block"},
+				{Type: C.TypeDirect, Tag: "direct"},
+			},
+			Route: &option.RouteOptions{Rules: []option.Rule{{
+				Type: C.RuleTypeDefault,
+				DefaultOptions: option.DefaultRule{
+					RawDefaultRule: option.RawDefaultRule{
+						Inbound: []string{"https-forward"},
+						// Both the HTTPS default and the explicit fixture port map to loopback.
+						Port: []uint16{443, originPort},
+					},
+					RuleAction: option.RuleAction{
+						Action: C.RuleActionTypeRoute,
+						RouteOptions: option.RouteActionOptions{
+							Outbound: "direct",
+							RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{
+								OverrideAddress: originAddr.IP.String(),
+								OverridePort:    originPort,
+							},
+						},
+					},
+				},
+			}}},
+		},
+	})
+	require.NoError(t, err)
+	defer instance.Close()
+	require.NoError(t, instance.Start())
+
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(serverPort))), 5*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	reader := std_bufio.NewReader(conn)
+	forward := func(authority string) (int, string) {
+		t.Helper()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+		// Write the absolute form directly so an empty explicit port is not normalized away.
+		_, err := io.WriteString(conn, "GET https://"+authority+"/ HTTP/1.1\r\nHost: "+originName+"\r\n\r\n")
+		require.NoError(t, err)
+		response, err := http.ReadResponse(reader, nil)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		require.False(t, response.Close)
+		body, err := io.ReadAll(response.Body)
+		require.NoError(t, err)
+		return response.StatusCode, string(body)
+	}
+
+	portString := strconv.Itoa(int(originPort))
+	authority := net.JoinHostPort(originName, portString)
+	status, body := forward(authority)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, originName, body)
+	status, body = forward(originName)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, originName, body)
+	for _, port := range []string{"65536", "0", ""} {
+		status, _ = forward(net.JoinHostPort(originName, port))
+		require.Equal(t, http.StatusBadRequest, status, "explicit port %q", port)
+	}
+	status, _ = forward(net.JoinHostPort("wrong-name.test", portString))
+	require.Equal(t, http.StatusBadGateway, status)
+	status, _ = forward(authority)
+	require.Equal(t, http.StatusOK, status)
+
+	// Replacing the store's CA must also stop reuse on this same client connection.
+	otherCA, err := os.ReadFile(otherCAPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(caPath, otherCA, 0o600))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, _ = forward(authority)
+		if status == http.StatusBadGateway {
+			break
+		}
+		require.Equal(t, http.StatusOK, status)
+		require.True(t, time.Now().Before(deadline), "origin is still trusted after certificate reload")
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func TestHTTPForwardLegacyClient(t *testing.T) {
