@@ -79,7 +79,9 @@ func (s *Set) Ranges6() []Range6 {
 }
 
 func (s *Set) Contains(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	// Match netipx.IPSet: a missing address would otherwise be compared as
+	// "::", and zoned addresses never match.
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	if addr.Is4() {
