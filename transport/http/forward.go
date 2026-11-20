@@ -4,11 +4,16 @@ import (
 	std_bufio "bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -19,14 +24,16 @@ import (
 
 type upstreamConn struct {
 	net.Conn
-	reader      *std_bufio.Reader
-	limiter     *readLimiter
-	user        string
-	source      M.Socksaddr
-	destination M.Socksaddr
-	routeValid  func() bool
-	done        chan struct{}
-	err         error
+	reader        *std_bufio.Reader
+	limiter       *readLimiter
+	user          string
+	source        M.Socksaddr
+	destination   M.Socksaddr
+	tlsServerName string
+	tlsRootPool   *x509.CertPool
+	routeValid    func() bool
+	done          chan struct{}
+	err           error
 }
 
 func (c *upstreamConn) closed() bool {
@@ -54,12 +61,19 @@ func (c *upstreamConn) closeErr() error {
 	}
 }
 
-func (c *serverConn) openUpstream(ctx context.Context, source M.Socksaddr, destination M.Socksaddr) *upstreamConn {
+func (c *serverConn) openUpstream(ctx context.Context, source M.Socksaddr, destination M.Socksaddr, tlsServerName string) (*upstreamConn, error) {
 	user, _ := auth.UserFromContext[string](ctx)
+	var rootPool *x509.CertPool
+	if tlsServerName != "" {
+		// The store replaces the pool on reload. Don't reuse a connection verified with an old pool.
+		rootPool = adapter.RootPoolFromContext(ctx)
+	}
 	if c.upstream != nil {
-		if c.upstream.user == user && c.upstream.source == source && c.upstream.destination == destination &&
-			!c.upstream.closed() && (c.upstream.routeValid == nil || c.upstream.routeValid()) {
-			return c.upstream
+		if c.upstream.user == user && c.upstream.source == source &&
+			c.upstream.destination == destination && c.upstream.tlsServerName == tlsServerName &&
+			c.upstream.tlsRootPool == rootPool && !c.upstream.closed() &&
+			(c.upstream.routeValid == nil || c.upstream.routeValid()) {
+			return c.upstream, nil
 		}
 		c.closeUpstream()
 	}
@@ -69,14 +83,47 @@ func (c *serverConn) openUpstream(ctx context.Context, source M.Socksaddr, desti
 	if snapshot := c.server.snapshotRouteRules; snapshot != nil {
 		routeValid = snapshot()
 	}
-	c.upstream = newUpstreamConn(ctx, c.handler, source, destination)
-	c.upstream.user = user
-	c.upstream.routeValid = routeValid
-	return c.upstream
+	upstream := newUpstreamConn(ctx, c.handler, source, destination)
+	upstream.user = user
+	upstream.routeValid = routeValid
+	if tlsServerName != "" {
+		// Verify the URL host even if routing rewrites the destination. A nil pool uses system roots.
+		tlsConn := tls.Client(upstream.Conn, &tls.Config{ServerName: tlsServerName, RootCAs: rootPool})
+		handshakeCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+		defer cancel()
+		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+			upstream.Close()
+			return nil, E.Errors(upstream.closeErr(), E.Cause(err, "upstream TLS handshake"))
+		}
+		upstream.Conn = tlsConn
+		upstream.limiter.reader = tlsConn
+		upstream.tlsServerName = tlsServerName
+		upstream.tlsRootPool = rootPool
+	}
+	c.upstream = upstream
+	return upstream, nil
 }
 
 func (c *serverConn) serveForward(ctx context.Context, request *http.Request, source M.Socksaddr, upgrade bool) (requestResult, error) {
-	destination, valid := forwardDestination(request)
+	var destination M.Socksaddr
+	var tlsServerName string
+	var valid bool
+	if request.URL.Scheme == "https" {
+		tlsServerName = request.URL.Hostname()
+		host := request.URL.Host
+		port := uint64(443)
+		var portErr error
+		if hostname, portString, err := net.SplitHostPort(host); err == nil {
+			host = hostname
+			port, portErr = strconv.ParseUint(portString, 10, 16)
+		}
+		if portErr == nil && port != 0 && tlsServerName != "" {
+			destination = M.ParseSocksaddrHostPort(host, uint16(port)).Unwrap()
+			valid = destination.IsValid()
+		}
+	} else {
+		destination, valid = forwardDestination(request)
+	}
 	if !valid {
 		return c.reject(request, requestKeepAlive(request), http.StatusBadRequest, nil, E.New("invalid forward target: ", request.URL.String()))
 	}
@@ -91,13 +138,19 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 		request.Header["User-Agent"] = nil
 	}
 	request.Close = false
+	upstream, err := c.openUpstream(ctx, source, destination, tlsServerName)
+	if err != nil {
+		if !keepAlive || request.Body != http.NoBody {
+			return c.rejectAndClose(request, http.StatusBadGateway, err)
+		}
+		return c.reject(request, true, http.StatusBadGateway, nil, err)
+	}
 	// Request.Write and Response.Write close the body, and net/http's (*body).Close
 	// drains an unread body to EOF from the connection reader.
 	if request.Body != http.NoBody {
 		request.Body = io.NopCloser(request.Body)
 	}
 
-	upstream := c.openUpstream(ctx, source, destination)
 	writeDone := make(chan error, 1)
 	go func() {
 		err := request.Write(upstream)
@@ -162,7 +215,7 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 		response.Header.Set("Proxy-Connection", "keep-alive")
 	}
 	response.Body = io.NopCloser(response.Body)
-	err := response.Write(c.conn)
+	err = response.Write(c.conn)
 	if err != nil {
 		c.closeUpstream()
 		c.finishRequestWrite(writeDone)
