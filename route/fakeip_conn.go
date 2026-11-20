@@ -18,6 +18,7 @@ type fakeIPNATPacketConn struct {
 	destination        M.Socksaddr
 	directAccess       sync.RWMutex
 	directDestinations map[netip.Addr]struct{}
+	directPorts        map[uint16]struct{}
 }
 
 func newFakeIPNATPacketConn(conn N.NetPacketConn, origin M.Socksaddr, destination M.Socksaddr) *fakeIPNATPacketConn {
@@ -31,33 +32,41 @@ func newFakeIPNATPacketConn(conn N.NetPacketConn, origin M.Socksaddr, destinatio
 
 func (c *fakeIPNATPacketConn) rewriteReadDestination(destination M.Socksaddr) M.Socksaddr {
 	if destination.Addr == c.origin.Addr {
-		return M.Socksaddr{
-			Addr: c.destination.Addr,
-			Fqdn: c.destination.Fqdn,
-			Port: destination.Port,
-		}
+		return translatePacketAddress(destination, c.origin, c.destination)
 	}
-	if destination.Addr.IsValid() {
-		c.directAccess.RLock()
-		_, recorded := c.directDestinations[destination.Addr]
-		c.directAccess.RUnlock()
-		if !recorded {
-			c.directAccess.Lock()
+	if destination.IsIP() && !c.isDirectDestination(destination) {
+		c.directAccess.Lock()
+		if destination.Addr == c.destination.Addr {
+			if c.directPorts == nil {
+				c.directPorts = make(map[uint16]struct{})
+			}
+			c.directPorts[destination.Port] = struct{}{}
+		} else {
 			c.directDestinations[destination.Addr] = struct{}{}
-			c.directAccess.Unlock()
 		}
+		c.directAccess.Unlock()
 	}
 	return destination
 }
 
+func (c *fakeIPNATPacketConn) isDirectDestination(destination M.Socksaddr) bool {
+	c.directAccess.RLock()
+	defer c.directAccess.RUnlock()
+	// Direct traffic to another port on the resolved IP can share this socket.
+	if destination.Addr == c.destination.Addr {
+		_, direct := c.directPorts[destination.Port]
+		return direct
+	}
+	_, direct := c.directDestinations[destination.Addr]
+	return direct
+}
+
 func (c *fakeIPNATPacketConn) rewriteWriteDestination(destination M.Socksaddr) M.Socksaddr {
-	if destination.Addr.IsValid() {
-		c.directAccess.RLock()
-		_, direct := c.directDestinations[destination.Addr]
-		c.directAccess.RUnlock()
-		if direct {
-			return destination
-		}
+	if destination.IsIP() && c.isDirectDestination(destination) {
+		return destination
+	}
+	if destination.Port == c.destination.Port {
+		return c.origin
 	}
 	return M.Socksaddr{
 		Addr: c.origin.Addr,
