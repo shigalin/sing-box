@@ -77,11 +77,12 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	}
 	serverEndpoint := &ServerEndpoint{
 		endpointBase: endpointBase{
-			Adapter: endpoint.NewAdapter(C.TypeMASQUEServer, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, nil),
-			router:  router,
-			logger:  logger,
-			system:  options.System,
-			network: service.FromContext[adapter.NetworkManager](ctx),
+			Adapter:       endpoint.NewAdapter(C.TypeMASQUEServer, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, nil),
+			router:        router,
+			logger:        logger,
+			system:        options.System,
+			network:       service.FromContext[adapter.NetworkManager](ctx),
+			inboundDetour: options.ListenOptions.Detour,
 		},
 		ctx:            ctx,
 		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
