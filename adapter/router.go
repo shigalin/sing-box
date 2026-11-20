@@ -41,6 +41,15 @@ type Router interface {
 	UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) error
 }
 
+// RouteRulesSnapshot returns a function that captures a validity check for the
+// router's current rules, or nil if the router does not expose snapshots.
+func RouteRulesSnapshot(router Router) func() func() bool {
+	if router, ok := router.(interface{ SnapshotRouteRules() func() bool }); ok {
+		return router.SnapshotRouteRules
+	}
+	return nil
+}
+
 type PreMatchAction uint8
 
 const (

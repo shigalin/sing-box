@@ -61,12 +61,13 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	inbound.authenticator.Store(auth.NewAuthenticator(options.Users))
 	inbound.server = http.NewServer(http.ServerOptions{
-		LoadAuthenticator: inbound.authenticator.Load,
-		Logger:            logger,
-		HTTP1:             serveHTTP1,
-		HTTP2:             serveHTTP2,
-		HTTP2Options:      options.HTTP2Options,
-		UDP:               true,
+		LoadAuthenticator:  inbound.authenticator.Load,
+		SnapshotRouteRules: adapter.RouteRulesSnapshot(router),
+		Logger:             logger,
+		HTTP1:              serveHTTP1,
+		HTTP2:              serveHTTP2,
+		HTTP2Options:       options.HTTP2Options,
+		UDP:                true,
 	})
 	if options.TLS != nil {
 		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{
