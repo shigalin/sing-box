@@ -70,6 +70,11 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		logger.Warn("QUIC is not included in this build, HTTP/3 is disabled")
 		versions = []int{1, 2}
 	}
+	// The default serves only supported transports. Without local TLS, such as
+	// behind a TLS-terminating proxy, HTTP/3 is unsupported.
+	if len(options.Version) == 0 && (options.TLS == nil || !options.TLS.Enabled) {
+		versions = slices.DeleteFunc(slices.Clone(versions), func(version int) bool { return version == 3 })
+	}
 	serveHTTP1 := slices.Contains(versions, 1)
 	serveHTTP2 := slices.Contains(versions, 2)
 	serveHTTP3 := slices.Contains(versions, 3)
