@@ -35,7 +35,7 @@
 
 !!! note ""
 
-    当内容只有一项时，可以忽略 JSON 数组 [] 标签
+    `version` 接受单个数字或数字数组。`address` 接受单个前缀字符串或前缀字符串数组。`users` 和 `advertise_routes` 即使只有一项，也必须使用数组。
 
 ## 监听字段
 
@@ -51,9 +51,9 @@
 
 可用值：`1`、`2`、`3`。
 
-默认提供全部版本。
+省略 `version` 或将其设为 `[]` 时，包含 QUIC 支持的构建会启用 `1`、`2` 和 `3`，不包含 QUIC 支持的构建只会启用 `1` 和 `2`。
 
-`3` 需要 TLS。
+HTTP/3 需要 TLS。在不包含 QUIC 支持的构建中，显式包含 `3` 会报错。
 
 ### users
 
@@ -111,13 +111,13 @@ IP 代理资源的 URI 模板路径，可以包含 `target` 和 `ipproto` 变量
 
 ## HTTP2 字段
 
-当 `version` 包含 `2` 时。
+当 `version` 包含 `2` 但不包含 `3` 时，使用这些字段。使用 [QUIC 字段](#quic-字段)且启用了 HTTP/2 时，其中与 HTTP/2 共用的设置也适用于 HTTP/2。
 
 参阅 [HTTP2 字段](/zh/configuration/shared/http2/)。
 
 ## QUIC 字段
 
-当 `version` 包含 `3`（默认）时，[HTTP2 字段](#http2-字段) 替换为 QUIC 字段。
+省略 `version`、将其设为 `[]` 或指定的版本包含 `3` 时，配置接受这组字段，即使构建不包含 QUIC 支持也是如此。不提供 HTTP/3 时，QUIC 专用设置不生效。
 
 参阅 [QUIC 字段](/zh/configuration/shared/quic/)。
 

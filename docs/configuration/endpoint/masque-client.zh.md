@@ -34,7 +34,7 @@
 
 !!! note ""
 
-    当内容只有一项时，可以忽略 JSON 数组 [] 标签
+    `headers` 中每个标头的值可以是字符串或字符串数组。`advertise_routes` 即使只有一个前缀，也必须使用数组。
 
 ## 字段
 
@@ -72,11 +72,9 @@ HTTP 请求的额外标头。
 
 HTTP 版本。
 
-可用值：`1`、`2`、`3`。
+可设置为 `1`、`2` 或 `3` 以选择 HTTP 版本。省略或设为 `0` 时，默认使用 `3`。
 
-默认使用 `3`。
-
-当为 `2` 时，[QUIC 字段](#quic-字段) 替换为 [HTTP2 字段](#http2-字段)。
+在不包含 QUIC 支持的构建中，如果 `disable_version_fallback` 为 `false`（默认值），省略 `version` 或将其设为 `0` 时会改选 `2`。显式将 `version` 设为 `3`，或使用默认版本并禁用回退，均需要 QUIC 支持。
 
 ### disable_version_fallback
 
@@ -120,13 +118,13 @@ HTTP/3 需要 TLS。
 
 ## HTTP2 字段
 
-当 `version` 为 `2` 时。
+显式将 `version` 设为 `2` 时，使用这些字段。使用 [QUIC 字段](#quic-字段)时，其中与 HTTP/2 共用的设置也适用于客户端回退到 HTTP/2 的情况。
 
 参阅 [HTTP2 字段](/zh/configuration/shared/http2/)。
 
 ## QUIC 字段
 
-当 `version` 为 `3`（默认）时。
+省略 `version` 或将其设为 `0` 或 `3` 时，配置接受这组字段，即使构建不包含 QUIC 支持也是如此。不使用 HTTP/3 时，QUIC 专用设置不生效。
 
 参阅 [QUIC 字段](/zh/configuration/shared/quic/)。
 
