@@ -73,7 +73,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	http2Options := options.HTTP2Options
 	if version == 3 {
 		http2Options = options.HTTP3Options.HTTP2Options
-		if options.Version == 0 && http.NewHTTP3Client == nil {
+		if options.Version == 0 && !options.DisableVersionFallback && http.NewHTTP3Client == nil {
 			version = 2
 		}
 	}

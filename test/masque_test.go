@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/masque"
+	transportHTTP "github.com/sagernet/sing-box/transport/http"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
@@ -261,6 +262,43 @@ func TestMASQUEServerDetour(t *testing.T) {
 					require.Equal(t, source, detour.metadata.Source)
 					require.Equal(t, destination, detour.metadata.Destination)
 				})
+			}
+		})
+	}
+}
+
+func TestMASQUEClientQUICAvailability(t *testing.T) {
+	for _, testCase := range []struct {
+		name            string
+		version         int
+		disableFallback bool
+		requiresQUIC    bool
+	}{
+		{"default-with-fallback", 0, false, false},
+		{"default-without-fallback", 0, true, true},
+		{"explicit-http3", 3, false, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			instance, err := box.New(box.Options{
+				Context: include.Context(t.Context()),
+				Options: option.Options{
+					Endpoints: []option.Endpoint{{Type: C.TypeMASQUEClient, Tag: "masque", Options: &option.MASQUEClientEndpointOptions{
+						ServerOptions:          option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
+						Version:                testCase.version,
+						DisableVersionFallback: testCase.disableFallback,
+						OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+							TLS: &option.OutboundTLSOptions{Enabled: true},
+						},
+					}}},
+				},
+			})
+			if instance != nil {
+				t.Cleanup(func() { instance.Close() })
+			}
+			if testCase.requiresQUIC && transportHTTP.NewHTTP3Client == nil {
+				require.ErrorIs(t, err, C.ErrQUICNotIncluded)
+			} else {
+				require.NoError(t, err)
 			}
 		})
 	}

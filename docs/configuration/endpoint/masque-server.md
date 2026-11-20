@@ -35,7 +35,7 @@
 
 !!! note ""
 
-    You can ignore the JSON Array [] tag when the content is only one item
+    `version` accepts a number or an array of numbers. `address` accepts a prefix string or an array of prefix strings. Use arrays for `users` and `advertise_routes`, even when they contain only one item.
 
 ## Listen Fields
 
@@ -51,9 +51,9 @@ List of HTTP versions to serve.
 
 Available values: `1`, `2`, `3`.
 
-All versions are used by default.
+If `version` is omitted or set to `[]`, the server enables `1`, `2`, and `3` on builds with QUIC support, and only `1` and `2` on builds without it.
 
-TLS is required for `3`.
+HTTP/3 requires TLS. Explicitly including `3` on a build without QUIC support is an error.
 
 ### users
 
@@ -111,13 +111,13 @@ Tunnel MTU.
 
 ## HTTP2 Fields
 
-When `version` contains `2`.
+Use these fields when `version` includes `2` but not `3`. When the [QUIC field set](#quic-fields) is used, its shared HTTP/2 settings also apply if HTTP/2 is enabled.
 
 See [HTTP2 Fields](/configuration/shared/http2/) for details.
 
 ## QUIC Fields
 
-When `version` contains `3` (default), [HTTP2 Fields](#http2-fields) are replaced by QUIC Fields.
+The configuration accepts these fields if `version` is omitted, set to `[]`, or includes `3`, even on builds without QUIC support. QUIC-only settings have no effect when HTTP/3 is not served.
 
 See [QUIC Fields](/configuration/shared/quic/) for details.
 
