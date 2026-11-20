@@ -41,10 +41,10 @@ type Router struct {
 	connection        adapter.ConnectionManager
 	network           adapter.NetworkManager
 	httpClientManager adapter.HTTPClientManager
-	rules             atomic.Pointer[[]adapter.Rule]
-	// ruleOptions mirrors rules as options, for holders that evaluate rules
-	// statically, such as the reference manager. Both are replaced together
-	// by UpdateRules, which then notifies ruleUpdateHooks.
+	rules             atomic.Pointer[routeRules]
+	// ruleOptions mirrors rules as options for holders that evaluate rules
+	// statically, such as the reference manager. UpdateRules stores both
+	// before notifying ruleUpdateHooks.
 	ruleOptions      atomic.Pointer[[]option.Rule]
 	ruleUpdateAccess sync.Mutex
 	// updateAccess serializes UpdateRules with itself and with the cleanups
@@ -87,6 +87,13 @@ type Router struct {
 	started             bool
 }
 
+// The rule list and the rule-sets it references are published together.
+// Each referenced rule-set publishes its own content independently.
+type routeRules struct {
+	rules    []adapter.Rule
+	ruleSets []adapter.RuleSet
+}
+
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
 	return &Router{
@@ -123,9 +130,6 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
 		}
 		ruleList = append(ruleList, rule)
 	}
-	r.rules.Store(&ruleList)
-	r.ruleOptions.Store(&rules)
-	r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
 	for i, options := range ruleSets {
 		for _, tag := range options.Tag {
 			if _, exists := r.ruleSetMap[tag]; exists {
@@ -143,6 +147,9 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
 			}
 		}
 	}
+	r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
+	r.publishRules(ruleList)
+	r.ruleOptions.Store(&rules)
 	return nil
 }
 
@@ -376,7 +383,45 @@ func (r *Router) Rules() []adapter.Rule {
 	if rules == nil {
 		return nil
 	}
-	return *rules
+	return rules.rules
+}
+
+// SnapshotRouteRules captures the rule list and each referenced rule-set's
+// content identity before routing a connection. The check is for later reuse,
+// not a guarantee that routing itself observes a frozen snapshot.
+func (r *Router) SnapshotRouteRules() func() bool {
+	rules := r.rules.Load()
+	var ruleSets []R.RuleSetSnapshot
+	if rules != nil {
+		ruleSets = make([]R.RuleSetSnapshot, len(rules.ruleSets))
+		for i, ruleSet := range rules.ruleSets {
+			ruleSets[i] = R.SnapshotRuleSet(ruleSet)
+		}
+	}
+	return func() bool {
+		if r.rules.Load() != rules {
+			return false
+		}
+		// Publications are never restored, so if all checks pass, all captured
+		// identities were current at the first load in this check.
+		for _, ruleSet := range ruleSets {
+			if !ruleSet.Valid() {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// publishRules is called during initialization or under updateAccess.
+func (r *Router) publishRules(rules []adapter.Rule) {
+	next := &routeRules{rules: rules, ruleSets: make([]adapter.RuleSet, 0, len(r.ruleSetTags))}
+	for tag := range r.ruleSetTags {
+		if ruleSet, loaded := r.ruleSetMap[tag]; loaded {
+			next.ruleSets = append(next.ruleSets, ruleSet)
+		}
+	}
+	r.rules.Store(next)
 }
 
 func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
@@ -495,11 +540,11 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 			}
 		}
 	}
-	r.rules.Store(&newRules)
+	r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
+	r.publishRules(newRules)
 	r.ruleOptions.Store(&rules)
 	r.ruleSets = newRuleSets
 	r.ruleSetOptions = newRuleSetOptions
-	r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
 	r.ruleRequirements = requirements
 	if !r.started {
 		// The searcher and the resolver are set up at start if needed.

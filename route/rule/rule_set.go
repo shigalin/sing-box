@@ -26,6 +26,25 @@ func NewRuleSet(ctx context.Context, logger logger.ContextLogger, tag string, op
 	}
 }
 
+// RuleSetSnapshot records the content publication used by a rule-set.
+type RuleSetSnapshot struct {
+	provider ruleSetContentProvider
+	content  *ruleSetContent
+}
+
+func SnapshotRuleSet(ruleSet adapter.RuleSet) RuleSetSnapshot {
+	if provider, ok := ruleSet.(ruleSetContentProvider); ok {
+		return RuleSetSnapshot{provider: provider, content: provider.loadContent()}
+	}
+	return RuleSetSnapshot{}
+}
+
+func (s RuleSetSnapshot) Valid() bool {
+	// Local and remote sets both publish a fresh content object at each
+	// replacement. Compare that same pointer matching loads, not a callback.
+	return s.provider != nil && s.provider.loadContent() == s.content
+}
+
 func extractIPSetFromRule(rawRule adapter.HeadlessRule) []*netipx.IPSet {
 	switch rule := rawRule.(type) {
 	case *DefaultHeadlessRule:
