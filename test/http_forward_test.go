@@ -192,6 +192,75 @@ func TestHTTPForwardKeepAlive(t *testing.T) {
 	require.Equal(t, int32(1), origin.connections.Load())
 }
 
+func TestHTTPForwardUpdateRules(t *testing.T) {
+	origin := func(body string) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			io.WriteString(writer, body)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	first := origin("first")
+	second := origin("second")
+	rules := func(outbound string, origin *httptest.Server) []option.Rule {
+		return []option.Rule{{
+			Type: C.RuleTypeDefault,
+			DefaultOptions: option.DefaultRule{
+				RawDefaultRule: option.RawDefaultRule{Inbound: []string{"http-in"}},
+				RuleAction: option.RuleAction{
+					Action: C.RuleActionTypeRoute,
+					RouteOptions: option.RouteActionOptions{
+						Outbound: outbound,
+						RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{
+							OverridePort: uint16(origin.Listener.Addr().(*net.TCPAddr).Port),
+						},
+					},
+				},
+			},
+		}}
+	}
+	instance := startInstance(t, option.Options{
+		Inbounds: []option.Inbound{{
+			Type: C.TypeHTTP,
+			Tag:  "http-in",
+			Options: &option.HTTPInboundOptions{
+				ListenOptions: option.ListenOptions{
+					Listen:     common.Ptr(badoption.Addr(localIP)),
+					ListenPort: serverPort,
+				},
+				Version: []int{1},
+			},
+		}},
+		Outbounds: []option.Outbound{
+			{Type: C.TypeDirect, Tag: "first"},
+			{Type: C.TypeDirect, Tag: "second"},
+		},
+		Route: &option.RouteOptions{Rules: rules("first", first)},
+	})
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(serverPort))), 5*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	reader := std_bufio.NewReader(conn)
+	forward := func(wantBody string) {
+		t.Helper()
+		request, err := http.NewRequest(http.MethodGet, first.URL, nil)
+		require.NoError(t, err)
+		require.NoError(t, request.WriteProxy(conn))
+		response, err := http.ReadResponse(reader, request)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		require.Equal(t, http.StatusOK, response.StatusCode)
+		require.False(t, response.Close)
+		body, err := io.ReadAll(response.Body)
+		require.NoError(t, err)
+		require.Equal(t, wantBody, string(body))
+	}
+	forward("first")
+	require.NoError(t, instance.Router().UpdateRules(rules("second", second), nil))
+	forward("second")
+}
+
 func TestHTTPForwardChunked(t *testing.T) {
 	startForwardProxy(t)
 	origin := newForwardOrigin(t)
