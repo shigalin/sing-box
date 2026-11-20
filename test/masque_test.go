@@ -464,6 +464,12 @@ func TestHTTP3ServerAvailability(t *testing.T) {
 				InboundTLSOptionsContainer: tlsOptions,
 			}}}},
 		},
+		{
+			name: "default MASQUE server without TLS",
+			options: option.Options{Endpoints: []option.Endpoint{{Type: C.TypeMASQUEServer, Options: &option.MASQUEServerEndpointOptions{
+				Address: []netip.Prefix{netip.MustParsePrefix("10.8.0.1/24")},
+			}}}},
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			instance, err := box.New(box.Options{Context: include.Context(t.Context()), Options: testCase.options})
