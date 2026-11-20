@@ -67,11 +67,11 @@ jobs:
       - name: Race-test authentication and QUIC integration
         if: matrix.os == 'ubuntu-latest'
         working-directory: test
-        run: go test -mod=readonly -race -count=1 -tags with_quic -timeout 5m -run '^(TestHTTPForward(UpdateUsers|UpdateRules|RuleSetReload|HTTPSRejectsUntrustedOrigin|HTTPSCertificateStore)|TestMASQUEServerDetour|TestRouterUpdateRules.*|TestQUICConcurrentUserUpdate|TestVLESSUpdateUsers|TestVMessUpdateUsers|TestSnellLargeUDP|TestSnellNATLargeUDP|TestSnellV[56]UDPResponseBoundary|TestSnellV5UDPConnectResponseBoundary|TestSnellUpdateUsers|TestSnellUpdateUsersReuse|TestSnellV6UpdateUsers|TestSnellV6UpdateUsersReuse|TestShadowTLSUpdateUsers|TestShadowTLSUpdateUsersReuse|TestShadowTLSSnellV6UpdateUsers|TestShadowTLSSnellV6UpdateUsersReuse|TestHysteriaSelf|TestHysteria2Self|TestTUICSelf)$' .
-      - name: Test MASQUE configuration without QUIC
+        run: go test -mod=readonly -race -count=1 -tags with_quic -timeout 5m -run '^(TestDirectUDPOverridePort|TestHTTP3ServerAvailability|TestHTTPForward(UpdateUsers|UpdateRules|ClashMode|RuleSetReload|HTTPSRejectsUntrustedOrigin|HTTPSCertificateStore)|TestMASQUE(ClientVersionAvailability|ServerDetour)|TestRouterUpdateRules.*|TestQUICConcurrentUserUpdate|TestVLESSUpdateUsers|TestVMessUpdateUsers|TestSnellLargeUDP|TestSnellNATLargeUDP|TestSnellV[56]UDPResponseBoundary|TestSnellV5UDPConnectResponseBoundary|TestSnellUpdateUsers|TestSnellUpdateUsersReuse|TestSnellV6UpdateUsers|TestSnellV6UpdateUsersReuse|TestShadowTLSUpdateUsers|TestShadowTLSUpdateUsersReuse|TestShadowTLSSnellV6UpdateUsers|TestShadowTLSSnellV6UpdateUsersReuse|TestHysteriaSelf|TestHysteria2Self|TestTUICSelf)$' .
+      - name: Test HTTP and MASQUE configuration without QUIC
         if: matrix.os == 'ubuntu-latest'
         working-directory: test
-        run: go test -mod=readonly -count=1 -timeout 2m -run '^TestMASQUEClientQUICAvailability$' .
+        run: go test -mod=readonly -count=1 -timeout 2m -run '^(TestHTTP3ServerAvailability|TestMASQUEClientVersionAvailability)$' .
       - name: Race-test Snell UDP with low memory
         if: matrix.os == 'ubuntu-latest'
         working-directory: test
@@ -87,8 +87,14 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ~1.27
-      - name: Race-test native HTTP/2 forwarding
+      - name: Race-test native HTTP/2 forwarding and MASQUE configuration
         working-directory: test
-        run: go test -mod=readonly -race -count=1 -timeout 2m -run '^(TestHTTPInboundHTTP2(Cleartext)?|TestHTTPForward(HTTP2Scheme|HTTP2Responses|EarlyResponse|UnexpectedSwitchingProtocols))$' .
+        run: go test -mod=readonly -race -count=1 -timeout 2m -run '^(TestHTTPInboundHTTP2(Cleartext)?|TestHTTPForward(HTTP2Scheme|HTTP2Responses|EarlyResponse|UnexpectedSwitchingProtocols)|TestMASQUE(ClientVersionAvailability|HTTP2ServerAvailability|HTTP1TunnelRejectsH2ALPN))$' .
+      - name: Race-test MASQUE with native HTTP/2 extended CONNECT
+        working-directory: test
+        run: go test -mod=readonly -race -count=1 -tags badlinkname -ldflags=-checklinkname=0 -timeout 2m -run '^TestMASQUESelfToSelf$/^HTTP2$' .
+      - name: Race-test MASQUE with legacy HTTP/2
+        working-directory: test
+        run: go test -mod=readonly -race -count=1 -tags http2legacy -timeout 2m -run '^TestMASQUESelfToSelf$/^HTTP2$' .
       - name: Race-test HTTP transport unit tests
         run: go test -mod=readonly -race -count=1 -timeout 2m ./transport/http

@@ -48,6 +48,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if serveHTTP3 && (options.TLS == nil || !options.TLS.Enabled) {
 		return nil, E.New("TLS is required for HTTP/3")
 	}
+	if serveHTTP3 && http.ConfigureHTTP3ListenerFunc == nil {
+		return nil, C.ErrQUICNotIncluded
+	}
 	if !serveHTTP1 && !serveHTTP2 && options.SetSystemProxy {
 		return nil, E.New("set_system_proxy requires HTTP/1 or HTTP/2")
 	}

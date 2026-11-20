@@ -76,6 +76,8 @@ Set to `1`, `2`, or `3` to select an HTTP version. If omitted or set to `0`, the
 
 On builds without QUIC support, an omitted or zero `version` selects `2` instead if `disable_version_fallback` is `false` (the default). Explicitly setting `version` to `3`, or using the default version with fallback disabled, requires QUIC support.
 
+When building with Go 1.27 or later, the client requires `-tags http2legacy` or `-tags badlinkname -ldflags=-checklinkname=0` to use HTTP/2 extended CONNECT. Without that support, HTTP/2 configurations require version fallback to be enabled. If TLS ALPN is explicitly configured, it must include `http/1.1` for fallback to work.
+
 ### disable_version_fallback
 
 Disable automatic fallback to lower HTTP version.
