@@ -27,11 +27,13 @@ import (
 
 	"github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/json/badoption"
+	"github.com/sagernet/sing/service"
 
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
@@ -200,6 +202,15 @@ func TestHTTPForwardKeepAlive(t *testing.T) {
 }
 
 func TestHTTPForwardUpdateRules(t *testing.T) {
+	testHTTPForwardRouteChange(t, false)
+}
+
+func TestHTTPForwardClashMode(t *testing.T) {
+	testHTTPForwardRouteChange(t, true)
+}
+
+func testHTTPForwardRouteChange(t *testing.T, changeMode bool) {
+	t.Helper()
 	origin := func(body string) *httptest.Server {
 		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			io.WriteString(writer, body)
@@ -209,11 +220,11 @@ func TestHTTPForwardUpdateRules(t *testing.T) {
 	}
 	first := origin("first")
 	second := origin("second")
-	rules := func(outbound string, origin *httptest.Server) []option.Rule {
-		return []option.Rule{{
+	rule := func(outbound string, origin *httptest.Server, mode string) option.Rule {
+		return option.Rule{
 			Type: C.RuleTypeDefault,
 			DefaultOptions: option.DefaultRule{
-				RawDefaultRule: option.RawDefaultRule{Inbound: []string{"http-in"}},
+				RawDefaultRule: option.RawDefaultRule{Inbound: []string{"http-in"}, ClashMode: mode},
 				RuleAction: option.RuleAction{
 					Action: C.RuleActionTypeRoute,
 					RouteOptions: option.RouteActionOptions{
@@ -224,9 +235,10 @@ func TestHTTPForwardUpdateRules(t *testing.T) {
 					},
 				},
 			},
-		}}
+		}
 	}
-	instance := startInstance(t, option.Options{
+	options := option.Options{
+		Log: &option.LogOptions{Level: "warning"},
 		Inbounds: []option.Inbound{{
 			Type: C.TypeHTTP,
 			Tag:  "http-in",
@@ -242,8 +254,19 @@ func TestHTTPForwardUpdateRules(t *testing.T) {
 			{Type: C.TypeDirect, Tag: "first"},
 			{Type: C.TypeDirect, Tag: "second"},
 		},
-		Route: &option.RouteOptions{Rules: rules("first", first)},
-	})
+		Route: &option.RouteOptions{Rules: []option.Rule{rule("first", first, "")}},
+	}
+	if changeMode {
+		options.Route.Rules = []option.Rule{rule("first", first, "Rule"), rule("second", second, "Direct")}
+		options.Services = []option.Service{{Type: C.TypeAPI, Options: &option.APIServiceOptions{
+			ListenOptions: option.ListenOptions{Listen: common.Ptr(badoption.Addr(localIP))},
+		}}}
+	}
+	ctx := include.Context(t.Context())
+	instance, err := box.New(box.Options{Context: ctx, Options: options})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, instance.Close()) })
+	require.NoError(t, instance.Start())
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(serverPort))), 5*time.Second)
 	require.NoError(t, err)
 	defer conn.Close()
@@ -264,7 +287,14 @@ func TestHTTPForwardUpdateRules(t *testing.T) {
 		require.Equal(t, wantBody, string(body))
 	}
 	forward("first")
-	require.NoError(t, instance.Router().UpdateRules(rules("second", second), nil))
+	if changeMode {
+		mode := service.PtrFromContext[clashmode.Manager](ctx)
+		require.NotNil(t, mode)
+		mode.SetMode("Direct")
+		require.Equal(t, "Direct", mode.Mode())
+	} else {
+		require.NoError(t, instance.Router().UpdateRules([]option.Rule{rule("second", second, "")}, nil))
+	}
 	forward("second")
 }
 
