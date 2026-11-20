@@ -46,26 +46,31 @@ type ServerOptions struct {
 	HTTP2Options      option.HTTP2Options
 	UDP               bool
 	Tunnels           map[string]TunnelHandler
+	// SnapshotRouteRules captures a validity check before routing an HTTP/1
+	// upstream connection. A failed check prevents reuse on a later request.
+	SnapshotRouteRules func() func() bool
 }
 
 type Server struct {
-	authenticator     *auth.Authenticator
-	loadAuthenticator func() *auth.Authenticator
-	logger            logger.ContextLogger
-	http1             bool
-	http2Server       *http2.Server
-	udp               bool
-	tunnels           map[string]TunnelHandler
+	authenticator      *auth.Authenticator
+	loadAuthenticator  func() *auth.Authenticator
+	snapshotRouteRules func() func() bool
+	logger             logger.ContextLogger
+	http1              bool
+	http2Server        *http2.Server
+	udp                bool
+	tunnels            map[string]TunnelHandler
 }
 
 func NewServer(options ServerOptions) *Server {
 	server := &Server{
-		authenticator:     options.Authenticator,
-		loadAuthenticator: options.LoadAuthenticator,
-		logger:            options.Logger,
-		http1:             options.HTTP1,
-		udp:               options.UDP,
-		tunnels:           options.Tunnels,
+		authenticator:      options.Authenticator,
+		loadAuthenticator:  options.LoadAuthenticator,
+		snapshotRouteRules: options.SnapshotRouteRules,
+		logger:             options.Logger,
+		http1:              options.HTTP1,
+		udp:                options.UDP,
+		tunnels:            options.Tunnels,
 	}
 	if options.HTTP2 {
 		server.http2Server = &http2.Server{
