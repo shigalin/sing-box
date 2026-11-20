@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/common/process"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	R "github.com/sagernet/sing-box/route/rule"
@@ -41,7 +42,9 @@ type Router struct {
 	connection        adapter.ConnectionManager
 	network           adapter.NetworkManager
 	httpClientManager adapter.HTTPClientManager
-	rules             atomic.Pointer[routeRules]
+	// clashMode is registered after the router is created, so Start resolves it.
+	clashMode *clashmode.Manager
+	rules     atomic.Pointer[routeRules]
 	// ruleOptions mirrors rules as options for holders that evaluate rules
 	// statically, such as the reference manager. UpdateRules stores both
 	// before notifying ruleUpdateHooks.
@@ -186,6 +189,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
 	switch stage {
 	case adapter.StartStateInitialize:
+		r.clashMode = service.PtrFromContext[clashmode.Manager](r.ctx)
 		// UpdateRules replaces rules and rule-sets at runtime, so the scope
 		// closes whatever is current at shutdown instead of the initial ones.
 		scope.Add(r.closeRuleSets)
@@ -386,11 +390,14 @@ func (r *Router) Rules() []adapter.Rule {
 	return rules.rules
 }
 
-// SnapshotRouteRules captures the rule list and each referenced rule-set's
-// content identity before routing a connection. The check is for later reuse,
-// not a guarantee that routing itself observes a frozen snapshot.
+// SnapshotRouteRules captures the rule list, referenced rule-sets and Clash mode
+// before routing a connection so later reuse can detect updates.
 func (r *Router) SnapshotRouteRules() func() bool {
 	rules := r.rules.Load()
+	var modeValid func() bool
+	if r.clashMode != nil {
+		modeValid = r.clashMode.SnapshotMode()
+	}
 	var ruleSets []R.RuleSetSnapshot
 	if rules != nil {
 		ruleSets = make([]R.RuleSetSnapshot, len(rules.ruleSets))
@@ -399,7 +406,7 @@ func (r *Router) SnapshotRouteRules() func() bool {
 		}
 	}
 	return func() bool {
-		if r.rules.Load() != rules {
+		if r.rules.Load() != rules || modeValid != nil && !modeValid() {
 			return false
 		}
 		// Publications are never restored, so if all checks pass, all captured
