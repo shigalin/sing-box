@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
@@ -17,7 +18,7 @@ type Manager struct {
 	ctx          context.Context
 	logger       log.Logger
 	dnsRouter    adapter.DNSRouter
-	mode         string
+	mode         atomic.Pointer[string]
 	modeList     []string
 	updateAccess sync.Mutex
 	updateHooks  []*observable.Subscriber[struct{}]
@@ -30,13 +31,14 @@ func NewManager(ctx context.Context, logger log.Logger, defaultMode string, mode
 	if !common.Contains(modeList, defaultMode) {
 		modeList = append([]string{defaultMode}, modeList...)
 	}
-	return &Manager{
+	manager := &Manager{
 		ctx:       ctx,
 		logger:    logger,
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
-		mode:      defaultMode,
 		modeList:  modeList,
 	}
+	manager.mode.Store(&defaultMode)
+	return manager
 }
 
 func (m *Manager) Name() string {
@@ -53,14 +55,20 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if common.Any(m.modeList, func(it string) bool {
 			return strings.EqualFold(it, mode)
 		}) {
-			m.mode = mode
+			m.mode.Store(&mode)
 		}
 	}
 	return nil
 }
 
 func (m *Manager) Mode() string {
-	return m.mode
+	return *m.mode.Load()
+}
+
+// SnapshotMode becomes invalid after a mode change, even if the mode is later restored.
+func (m *Manager) SnapshotMode() func() bool {
+	mode := m.mode.Load()
+	return func() bool { return m.mode.Load() == mode }
 }
 
 func (m *Manager) ModeList() []string {
@@ -82,15 +90,15 @@ func (m *Manager) SetMode(newMode string) {
 	if !common.Contains(m.modeList, newMode) {
 		return
 	}
-	if newMode == m.mode {
+	m.updateAccess.Lock()
+	defer m.updateAccess.Unlock()
+	if newMode == m.Mode() {
 		return
 	}
-	m.mode = newMode
-	m.updateAccess.Lock()
+	m.mode.Store(&newMode)
 	for _, hook := range m.updateHooks {
 		hook.Emit(struct{}{})
 	}
-	m.updateAccess.Unlock()
 	m.dnsRouter.ClearCache()
 	cacheFile := service.FromContext[adapter.CacheFile](m.ctx)
 	if cacheFile != nil {
