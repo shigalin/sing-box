@@ -110,6 +110,11 @@ func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, req
 }
 
 func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request *ClientTunnelRequest) (net.Conn, error) {
+	if tlsConn, loaded := conn.(connectionStater); loaded {
+		if protocol := tlsConn.ConnectionState().NegotiatedProtocol; protocol != "" && protocol != "http/1.1" {
+			return nil, E.New("HTTP/1.1 tunnel cannot use negotiated ALPN ", protocol)
+		}
+	}
 	stop := context.AfterFunc(ctx, func() {
 		conn.Close()
 	})
