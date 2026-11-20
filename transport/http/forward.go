@@ -24,6 +24,7 @@ type upstreamConn struct {
 	user        string
 	source      M.Socksaddr
 	destination M.Socksaddr
+	routeValid  func() bool
 	done        chan struct{}
 	err         error
 }
@@ -56,13 +57,21 @@ func (c *upstreamConn) closeErr() error {
 func (c *serverConn) openUpstream(ctx context.Context, source M.Socksaddr, destination M.Socksaddr) *upstreamConn {
 	user, _ := auth.UserFromContext[string](ctx)
 	if c.upstream != nil {
-		if c.upstream.user == user && c.upstream.source == source && c.upstream.destination == destination && !c.upstream.closed() {
+		if c.upstream.user == user && c.upstream.source == source && c.upstream.destination == destination &&
+			!c.upstream.closed() && (c.upstream.routeValid == nil || c.upstream.routeValid()) {
 			return c.upstream
 		}
 		c.closeUpstream()
 	}
+	// Capture before routing so a concurrent publication cannot make a
+	// connection routed under older rules look current on a later request.
+	var routeValid func() bool
+	if snapshot := c.server.snapshotRouteRules; snapshot != nil {
+		routeValid = snapshot()
+	}
 	c.upstream = newUpstreamConn(ctx, c.handler, source, destination)
 	c.upstream.user = user
+	c.upstream.routeValid = routeValid
 	return c.upstream
 }
 
