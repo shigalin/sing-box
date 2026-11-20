@@ -41,6 +41,8 @@
 
 参阅 [监听字段](/zh/configuration/shared/listen/)。`udp_timeout` 属于下方的 [UDP NAT 字段](#udp-nat-字段)。
 
+`detour` 适用于由路由器处理的隧道内 TCP 和 UDP 连接。启用 `system` 时，直接交给系统 TUN 接口的数据包不经过 `detour`。
+
 ## 字段
 
 ### version

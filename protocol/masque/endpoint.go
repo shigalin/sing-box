@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-box/transport/masque"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -28,10 +29,11 @@ func RegisterEndpoint(registry *endpoint.Registry) {
 
 type endpointBase struct {
 	endpoint.Adapter
-	router  adapter.Router
-	logger  log.ContextLogger
-	system  bool
-	network adapter.NetworkManager
+	router        adapter.Router
+	logger        log.ContextLogger
+	system        bool
+	network       adapter.NetworkManager
+	inboundDetour string
 }
 
 func newDeviceOptions(ctx context.Context, logger log.ContextLogger, handler tun.Handler, options option.MASQUEEndpointOptions, udpTimeout time.Duration, address []netip.Prefix) *device.Options {
@@ -64,6 +66,8 @@ func (e *endpointBase) newConnection(ctx context.Context, endpoint adapter.Endpo
 	var metadata adapter.InboundContext
 	metadata.Inbound = endpoint.Tag()
 	metadata.InboundType = endpoint.Type()
+	//nolint:staticcheck
+	metadata.InboundDetour = e.inboundDetour
 	metadata.Source = source
 	if isLocalAddress(localAddresses, destination.Addr) {
 		metadata.OriginDestination = destination
@@ -79,6 +83,8 @@ func (e *endpointBase) newPacketConnection(ctx context.Context, endpoint adapter
 	var metadata adapter.InboundContext
 	metadata.Inbound = endpoint.Tag()
 	metadata.InboundType = endpoint.Type()
+	//nolint:staticcheck
+	metadata.InboundDetour = e.inboundDetour
 	metadata.Source = source
 	if isLocalAddress(localAddresses, destination.Addr) {
 		metadata.OriginDestination = destination
@@ -104,6 +110,10 @@ func (e *endpointBase) newDNSPacket(ctx context.Context, endpoint adapter.Endpoi
 }
 
 func (e *endpointBase) judgeFlow(ctx context.Context, endpoint adapter.Endpoint, localAddresses []netip.Prefix, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if e.inboundDetour != "" && (network == uint8(header.TCPProtocolNumber) || network == uint8(header.UDPProtocolNumber)) {
+		// Only the connection router can inject into an inbound detour.
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	if isLocalAddress(localAddresses, destination.Addr()) {
 		if e.system {
 			return tun.FlowVerdict{Action: tun.ActionAccept}
