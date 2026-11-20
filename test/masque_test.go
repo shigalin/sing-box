@@ -8,7 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"os"
+	"os/exec"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -36,6 +39,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 )
 
 const (
@@ -267,16 +271,22 @@ func TestMASQUEServerDetour(t *testing.T) {
 	}
 }
 
-func TestMASQUEClientQUICAvailability(t *testing.T) {
+func TestMASQUEClientVersionAvailability(t *testing.T) {
 	for _, testCase := range []struct {
 		name            string
 		version         int
 		disableFallback bool
 		requiresQUIC    bool
+		requiresHTTP2   bool
+		alpn            []string
 	}{
-		{"default-with-fallback", 0, false, false},
-		{"default-without-fallback", 0, true, true},
-		{"explicit-http3", 3, false, true},
+		{name: "default-with-fallback"},
+		{name: "default-without-fallback", disableFallback: true, requiresQUIC: true},
+		{name: "explicit-http3", version: 3, requiresQUIC: true},
+		{name: "http2-with-fallback", version: 2},
+		{name: "http2-without-fallback", version: 2, disableFallback: true, requiresHTTP2: true},
+		{name: "http2-with-fallback-and-h2-only-alpn", version: 2, alpn: []string{"h2"}, requiresHTTP2: true},
+		{name: "http2-with-fallback-and-http1-alpn", version: 2, alpn: []string{"h2", "http/1.1"}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			instance, err := box.New(box.Options{
@@ -287,7 +297,7 @@ func TestMASQUEClientQUICAvailability(t *testing.T) {
 						Version:                testCase.version,
 						DisableVersionFallback: testCase.disableFallback,
 						OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
-							TLS: &option.OutboundTLSOptions{Enabled: true},
+							TLS: &option.OutboundTLSOptions{Enabled: true, ALPN: testCase.alpn},
 						},
 					}}},
 				},
@@ -296,6 +306,171 @@ func TestMASQUEClientQUICAvailability(t *testing.T) {
 				t.Cleanup(func() { instance.Close() })
 			}
 			if testCase.requiresQUIC && transportHTTP.NewHTTP3Client == nil {
+				require.ErrorIs(t, err, C.ErrQUICNotIncluded)
+			} else if testCase.requiresHTTP2 && !expectMASQUEClientHTTP2 {
+				require.ErrorContains(t, err, "HTTP/2 extended CONNECT")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestMASQUEHTTP1TunnelRejectsH2ALPN(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	address := M.ParseSocksaddr(server.Listener.Addr().String())
+	client, err := transportHTTP.NewClientWithTLS(t.Context(), log.StdLogger(), N.SystemDialer,
+		option.ServerOptions{Server: address.AddrString(), ServerPort: address.Port},
+		option.OutboundTLSOptions{Enabled: true, Insecure: true, ALPN: []string{"h2"}},
+		nil, transportHTTP.ClientOptions{Version: 1})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, err = client.OpenTunnel(ctx, "connect-ip", "/connect")
+	require.ErrorContains(t, err, "HTTP/1.1 tunnel cannot use negotiated ALPN h2")
+}
+
+func TestMASQUEHTTP2ServerAvailability(t *testing.T) {
+	if expectMASQUEClientHTTP2 {
+		testMASQUEHTTP2ServerAvailability(t, true)
+		return
+	}
+	const childExpectation = "SING_BOX_TEST_MASQUE_HTTP2_SERVER"
+	if expected := os.Getenv(childExpectation); expected != "" {
+		testMASQUEHTTP2ServerAvailability(t, expected == "enabled")
+		return
+	}
+	// Go reads GODEBUG during initialization. Exercise each setting in a fresh process.
+	for _, testCase := range []struct{ name, godebug string }{
+		{"disabled", ""},
+		{"enabled", "http2xconnect=1"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			executable, err := os.Executable()
+			require.NoError(t, err)
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestMASQUEHTTP2ServerAvailability$", "-test.timeout=20s")
+			cmd.Env = append(os.Environ(), childExpectation+"="+testCase.name, "GODEBUG="+testCase.godebug)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+		})
+	}
+}
+
+func testMASQUEHTTP2ServerAvailability(t *testing.T, wantExtendedConnect bool) {
+	t.Helper()
+	_, certPath, keyPath := createSelfSignedCertificate(t, "example.org")
+	port := reserveOpenVPNTCPPort(t)
+	options := &option.MASQUEServerEndpointOptions{
+		Version: []int{2},
+		Address: []netip.Prefix{netip.MustParsePrefix(masqueServerAddress + "/24")},
+		ListenOptions: option.ListenOptions{
+			Listen:     common.Ptr(badoption.Addr(localIP)),
+			ListenPort: port,
+		},
+		InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{TLS: &option.InboundTLSOptions{
+			Enabled:         true,
+			CertificatePath: certPath,
+			KeyPath:         keyPath,
+		}},
+	}
+	newServer := func() (*box.Box, error) {
+		server, err := box.New(box.Options{
+			Context: include.Context(t.Context()),
+			Options: option.Options{Endpoints: []option.Endpoint{{Type: C.TypeMASQUEServer, Options: options}}},
+		})
+		if server != nil {
+			t.Cleanup(func() { require.NoError(t, server.Close()) })
+		}
+		return server, err
+	}
+	server, err := newServer()
+	if !wantExtendedConnect {
+		require.ErrorContains(t, err, "HTTP/2 extended CONNECT")
+		// HTTP/3 must not let an h2-only ALPN fall back to defaults on TCP.
+		if transportHTTP.ConfigureHTTP3ListenerFunc != nil {
+			options.Version = []int{1, 2, 3}
+			options.TLS.ALPN = []string{"h2"}
+			_, err = newServer()
+			require.ErrorContains(t, err, "HTTP/2 extended CONNECT")
+		}
+		options.Version = []int{1, 2}
+		options.TLS.ALPN = []string{"h2", "http/1.1"}
+		server, err = newServer()
+	}
+	require.NoError(t, err)
+	require.NoError(t, server.Start())
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", net.JoinHostPort(localIP.String(), strconv.Itoa(int(port))), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"h2", "http/1.1"},
+	})
+	require.NoError(t, err)
+	defer conn.Close()
+	if !wantExtendedConnect {
+		require.Equal(t, "http/1.1", conn.ConnectionState().NegotiatedProtocol)
+		return
+	}
+	require.Equal(t, "h2", conn.ConnectionState().NegotiatedProtocol)
+	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+	_, err = io.WriteString(conn, http2.ClientPreface)
+	require.NoError(t, err)
+	framer := http2.NewFramer(conn, conn)
+	require.NoError(t, framer.WriteSettings())
+	frame, err := framer.ReadFrame()
+	require.NoError(t, err)
+	settings, ok := frame.(*http2.SettingsFrame)
+	require.True(t, ok, "first frame is %T", frame)
+	value, advertised := settings.Value(http2.SettingEnableConnectProtocol)
+	require.True(t, advertised, "HTTP/2 server must advertise extended CONNECT")
+	require.Equal(t, uint32(1), value)
+}
+
+func TestHTTP3ServerAvailability(t *testing.T) {
+	_, certPath, keyPath := createSelfSignedCertificate(t, "example.org")
+	tlsOptions := option.InboundTLSOptionsContainer{TLS: &option.InboundTLSOptions{
+		Enabled:         true,
+		CertificatePath: certPath,
+		KeyPath:         keyPath,
+	}}
+	for _, testCase := range []struct {
+		name         string
+		options      option.Options
+		requiresQUIC bool
+	}{
+		{
+			name: "explicit HTTP inbound",
+			options: option.Options{Inbounds: []option.Inbound{{Type: C.TypeHTTP, Options: &option.HTTPInboundOptions{
+				Version:                    []int{1, 3},
+				InboundTLSOptionsContainer: tlsOptions,
+			}}}},
+			requiresQUIC: true,
+		},
+		{
+			name: "explicit MASQUE server",
+			options: option.Options{Endpoints: []option.Endpoint{{Type: C.TypeMASQUEServer, Options: &option.MASQUEServerEndpointOptions{
+				Version:                    []int{3},
+				Address:                    []netip.Prefix{netip.MustParsePrefix("10.8.0.1/24")},
+				InboundTLSOptionsContainer: tlsOptions,
+			}}}},
+			requiresQUIC: true,
+		},
+		{
+			name: "default MASQUE server",
+			options: option.Options{Endpoints: []option.Endpoint{{Type: C.TypeMASQUEServer, Options: &option.MASQUEServerEndpointOptions{
+				Address:                    []netip.Prefix{netip.MustParsePrefix("10.8.0.1/24")},
+				InboundTLSOptionsContainer: tlsOptions,
+			}}}},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			instance, err := box.New(box.Options{Context: include.Context(t.Context()), Options: testCase.options})
+			if instance != nil {
+				t.Cleanup(func() { require.NoError(t, instance.Close()) })
+			}
+			if testCase.requiresQUIC && transportHTTP.ConfigureHTTP3ListenerFunc == nil {
 				require.ErrorIs(t, err, C.ErrQUICNotIncluded)
 			} else {
 				require.NoError(t, err)
@@ -314,7 +489,10 @@ func TestMASQUESelfToSelf(t *testing.T) {
 		{"HTTP1", 1},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			environment := startMASQUE(t, nil, testCase.version, true, 0, nil, nil)
+			if testCase.version == 2 && !expectMASQUEClientHTTP2 {
+				t.Skip("HTTP/2 extended CONNECT is unavailable for clients in this build")
+			}
+			environment := startMASQUE(t, []int{testCase.version}, testCase.version, true, 0, nil, nil)
 			testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
 		})
 	}

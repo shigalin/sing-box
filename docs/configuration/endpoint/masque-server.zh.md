@@ -51,9 +51,11 @@
 
 可用值：`1`、`2`、`3`。
 
-省略 `version` 或将其设为 `[]` 时，包含 QUIC 支持的构建会启用 `1`、`2` 和 `3`，不包含 QUIC 支持的构建只会启用 `1` 和 `2`。
+省略 `version` 或将其设为 `[]` 时，服务端启用 HTTP/1.1，以及当前支持的 HTTP/2 和 HTTP/3。
 
 HTTP/3 需要 TLS。在不包含 QUIC 支持的构建中，显式包含 `3` 会报错。
+
+MASQUE 的 HTTP/2 传输需要扩展 CONNECT。使用 Go 1.27 或更新版本时，可通过 `-tags http2legacy` 或 `-tags badlinkname -ldflags=-checklinkname=0` 构建，也可以在启动原生 HTTP/2 服务端前设置 `GODEBUG=http2xconnect=1`。缺少扩展 CONNECT 支持时，仅配置 HTTP/2 会报错。同时配置其他 HTTP 版本时会跳过 HTTP/2。
 
 ### users
 

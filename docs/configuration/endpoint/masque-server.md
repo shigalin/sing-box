@@ -51,9 +51,11 @@ List of HTTP versions to serve.
 
 Available values: `1`, `2`, `3`.
 
-If `version` is omitted or set to `[]`, the server enables `1`, `2`, and `3` on builds with QUIC support, and only `1` and `2` on builds without it.
+If `version` is omitted or set to `[]`, the server enables HTTP/1.1 and any supported HTTP/2 and HTTP/3 transports.
 
 HTTP/3 requires TLS. Explicitly including `3` on a build without QUIC support is an error.
+
+MASQUE over HTTP/2 requires extended CONNECT support. With Go 1.27 or later, enable it with `-tags http2legacy`, `-tags badlinkname -ldflags=-checklinkname=0`, or by setting `GODEBUG=http2xconnect=1` before starting the native HTTP/2 server. If extended CONNECT is unavailable, a server configured to serve only HTTP/2 fails configuration validation. A server with other HTTP versions enabled skips HTTP/2.
 
 ### users
 

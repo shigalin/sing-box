@@ -31,7 +31,11 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+
+	"golang.org/x/net/http2"
 )
+
+var errHTTP2ServerUnavailable = E.New("MASQUE HTTP/2 extended CONNECT is unavailable, enable GODEBUG=http2xconnect=1 or rebuild with HTTP/2 extended CONNECT support")
 
 var (
 	_ adapter.OutboundWithPreferredRoutes = (*ServerEndpoint)(nil)
@@ -71,6 +75,17 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	serveHTTP3 := slices.Contains(versions, 3)
 	if serveHTTP3 && (options.TLS == nil || !options.TLS.Enabled) {
 		return nil, E.New("TLS is required for HTTP/3")
+	}
+	if serveHTTP3 && http.ConfigureHTTP3ListenerFunc == nil {
+		return nil, C.ErrQUICNotIncluded
+	}
+	unsupportedHTTP2 := serveHTTP2 && !http.HTTP2ExtendedConnectServerAvailable()
+	if unsupportedHTTP2 {
+		if !serveHTTP1 && !serveHTTP3 {
+			return nil, errHTTP2ServerUnavailable
+		}
+		serveHTTP2 = false
+		logger.Warn("HTTP/2 extended CONNECT is unavailable, MASQUE HTTP/2 is disabled")
 	}
 	if options.HTTP3Options.InitialPacketSize == 0 {
 		options.HTTP3Options.InitialPacketSize = min(int(options.MTU)+masque.QUICPacketOverhead, math.MaxUint16)
@@ -122,6 +137,17 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			return nil, tlsErr
 		}
 		if tlsConfig != nil {
+			if unsupportedHTTP2 && slices.Contains(tlsConfig.NextProtos(), http2.NextProtoTLS) {
+				protocols := slices.DeleteFunc(slices.Clone(tlsConfig.NextProtos()), func(protocol string) bool {
+					return protocol == http2.NextProtoTLS
+				})
+				// An empty list would let ConfigureTLS replace the user's ALPN with
+				// defaults. That only matters while TCP still serves HTTP/1.
+				if len(protocols) == 0 && serveHTTP1 {
+					return nil, errHTTP2ServerUnavailable
+				}
+				tlsConfig.SetNextProtos(protocols)
+			}
 			serverEndpoint.httpServer.ConfigureTLS(tlsConfig)
 		}
 		serverEndpoint.tlsConfig = tlsConfig

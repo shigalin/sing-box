@@ -76,6 +76,8 @@ HTTP 版本。
 
 在不包含 QUIC 支持的构建中，如果 `disable_version_fallback` 为 `false`（默认值），省略 `version` 或将其设为 `0` 时会改选 `2`。显式将 `version` 设为 `3`，或使用默认版本并禁用回退，均需要 QUIC 支持。
 
+使用 Go 1.27 或更新版本构建时，客户端需要 `-tags http2legacy` 或 `-tags badlinkname -ldflags=-checklinkname=0` 才能使用 HTTP/2 扩展 CONNECT。缺少该支持时，HTTP/2 配置必须允许版本回退。若显式配置了 TLS ALPN，列表须包含 `http/1.1` 才能回退。
+
 ### disable_version_fallback
 
 禁用自动回退到更低的 HTTP 版本。
