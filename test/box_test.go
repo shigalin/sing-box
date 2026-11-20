@@ -37,6 +37,11 @@ func init() {
 }
 
 func startInstance(t *testing.T, options option.Options) *box.Box {
+	instance, _ := startInstanceWithContext(t, options)
+	return instance
+}
+
+func startInstanceWithContext(t *testing.T, options option.Options) (*box.Box, context.Context) {
 	if debug.Enabled {
 		options.Log = &option.LogOptions{
 			Level: "trace",
@@ -47,10 +52,10 @@ func startInstance(t *testing.T, options option.Options) *box.Box {
 		}
 	}
 	var instance *box.Box
+	var ctx context.Context
 	var cancel context.CancelFunc
 	var err error
 	for retry := 0; retry < 3; retry++ {
-		var ctx context.Context
 		ctx, cancel = context.WithCancel(service.ExtendContext(globalCtx))
 		instance, err = box.New(box.Options{
 			Context: ctx,
@@ -70,7 +75,7 @@ func startInstance(t *testing.T, options option.Options) *box.Box {
 		instance.Close()
 		cancel()
 	})
-	return instance
+	return instance, ctx
 }
 
 func testSuit(t *testing.T, clientPort uint16, testPort uint16) {
