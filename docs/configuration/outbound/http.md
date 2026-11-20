@@ -60,11 +60,19 @@ HTTP version.
 
 Available values: `1`, `2`, `3`.
 
-`2` is used by default, or `1` if `path` or the `Host` header is set.
+When omitted or set to `0`, `2` is preferred, or `1` if `path` or the `Host` header is set.
 
 `path` and the `Host` header are only available for `1`.
 
-When `3`, [HTTP2 Fields](#http2-fields) are replaced by [QUIC Fields](#quic-fields).
+The outbound does not support cleartext HTTP/2 (`h2c`). When `2` is selected explicitly or by default:
+
+* Without TLS, the outbound uses HTTP/1.1 over plain TCP from the start if fallback is allowed
+  (the default). Otherwise, the configuration is rejected.
+* With TLS, the outbound uses HTTP/2 when ALPN negotiates `h2`. If the TLS handshake succeeds
+  without negotiating `h2`, fallback uses HTTP/1.1 over TLS, not cleartext. With fallback disabled,
+  the connection fails instead.
+
+TLS is required for `3`. When `3` is selected, [HTTP2 Fields](#http2-fields) are replaced by [QUIC Fields](#quic-fields).
 
 #### disable_version_fallback
 

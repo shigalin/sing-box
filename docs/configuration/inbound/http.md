@@ -37,6 +37,13 @@ Available values: `1`, `2`, `3`.
 
 `1` and `2` are used by default.
 
+When `2` is enabled, HTTP/2 over TLS uses ALPN (`h2`). Without TLS, the inbound accepts
+cleartext HTTP/2 (`h2c`) by prior knowledge: the client must start with the HTTP/2 connection
+preface, not an HTTP/1.1 Upgrade request.
+
+Cleartext HTTP/2 supports CONNECT tunneling only. For ordinary forward proxy requests
+(e.g. `GET`) over a cleartext connection, enable `1` and use HTTP/1.1 instead.
+
 TLS is required for `3`.
 
 #### tls

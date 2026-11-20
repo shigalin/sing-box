@@ -152,6 +152,40 @@ func TestHTTPInboundHTTP2(t *testing.T) {
 	require.Equal(t, int32(4), origin.connections.Load())
 }
 
+func TestHTTPForwardHTTP2Scheme(t *testing.T) {
+	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
+	startTLSHTTPInbound(t, certPem, keyPem, nil, nil)
+	origin := newForwardOrigin(t)
+	clientConn := dialHTTP2Proxy(t, serverPort)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, origin.url("/hello"), nil)
+	require.NoError(t, err)
+	request.Header.Set("User-Agent", "")
+	request.Header.Set("Proxy-Authorization", proxyAuthorization)
+
+	// Keep the authority and path identical. TLS to the proxy doesn't imply
+	// TLS to the origin, and an HTTPS target must never be sent in cleartext.
+	request.URL.Scheme = "https"
+	response, err := clientConn.RoundTrip(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusBadRequest, response.StatusCode)
+	require.Zero(t, origin.connections.Load())
+
+	request = request.Clone(ctx)
+	request.URL.Scheme = "http"
+	response, err = clientConn.RoundTrip(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(body))
+	require.EqualValues(t, 1, origin.connections.Load())
+}
+
 type http2ProxyServer struct {
 	listener    net.Listener
 	connections atomic.Int32
@@ -398,13 +432,16 @@ func TestHTTPInboundHTTP2Cleartext(t *testing.T) {
 	require.Equal(t, "hello", string(body))
 	tunnel.close()
 
-	forwardRequest, err := http.NewRequest(http.MethodGet, origin.url("/hello"), nil)
-	require.NoError(t, err)
-	forwardRequest.Header.Set("Proxy-Authorization", proxyAuthorization)
-	forwardResponse, err := clientConn.RoundTrip(forwardRequest)
-	require.NoError(t, err)
-	forwardResponse.Body.Close()
-	require.Equal(t, http.StatusBadRequest, forwardResponse.StatusCode)
+	for _, scheme := range []string{"http", "https"} {
+		forwardRequest, err := http.NewRequest(http.MethodGet, scheme+"://"+origin.host()+"/hello", nil)
+		require.NoError(t, err)
+		forwardRequest.Header.Set("Proxy-Authorization", proxyAuthorization)
+		forwardResponse, err := clientConn.RoundTrip(forwardRequest)
+		require.NoError(t, err)
+		forwardResponse.Body.Close()
+		require.Equal(t, http.StatusBadRequest, forwardResponse.StatusCode)
+	}
+	require.EqualValues(t, 1, origin.connections.Load())
 }
 
 func TestHTTPOutboundHTTP2Deadline(t *testing.T) {

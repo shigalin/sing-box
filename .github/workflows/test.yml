@@ -72,3 +72,19 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         working-directory: test
         run: go test -mod=readonly -race -count=1 -tags 'with_quic with_low_memory' -timeout 2m -run '^(TestSnellV[56]LargeFirstUDP|TestSnellNATLargeUDP)$' .
+
+  test-native-http2:
+    name: Test native HTTP/2 forwarding
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ~1.27
+      - name: Race-test native HTTP/2 forwarding
+        working-directory: test
+        run: go test -mod=readonly -race -count=1 -timeout 2m -run '^(TestHTTPInboundHTTP2(Cleartext)?|TestHTTPForward(HTTP2Scheme|HTTP2Responses|EarlyResponse|UnexpectedSwitchingProtocols))$' .
+      - name: Race-test HTTP transport unit tests
+        run: go test -mod=readonly -race -count=1 -timeout 2m ./transport/http
