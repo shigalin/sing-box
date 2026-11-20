@@ -48,6 +48,7 @@ install -Dm644 "$PROJECT/release/config/sing-box.confd" "$ROOT_DIR/etc/conf.d/si
 # Service files
 install -Dm644 "$PROJECT/release/config/sing-box.service" "$ROOT_DIR/usr/lib/systemd/system/sing-box.service"
 install -Dm644 "$PROJECT/release/config/sing-box@.service" "$ROOT_DIR/usr/lib/systemd/system/sing-box@.service"
+install -Dm644 "$PROJECT/release/config/sing-box-split-dns.xml" "$ROOT_DIR/usr/share/dbus-1/system.d/sing-box-split-dns.conf"
 
 # Completions
 install -Dm644 "$PROJECT/release/completions/sing-box.bash" "$ROOT_DIR/usr/share/bash-completion/completions/sing-box.bash"
@@ -91,4 +92,6 @@ apk --root "$APK_ROOT_DIR" mkpkg \
   --info "url:https://sing-box.sagernet.org/" \
   --info "maintainer:nekohasekai <contact-git@sekai.icu>" \
   --files "$ROOT_DIR" \
+  --script "post-install:$PROJECT/release/config/sing-box.postinst" \
+  --script "post-upgrade:$PROJECT/release/config/sing-box.postinst" \
   --output "$OUTPUT_PATH"
