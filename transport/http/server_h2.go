@@ -54,8 +54,14 @@ func (c *statedConn) ConnectionState() tls.ConnectionState {
 func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
 	serveConn := reader.cachedConn(conn)
 	stater, isStater := conn.(connectionStater)
-	if isStater && serveConn != conn {
-		serveConn = &statedConn{Conn: serveConn, stater: stater}
+	var requestScheme func(*http.Request) string
+	if isStater {
+		if serveConn != conn {
+			serveConn = &statedConn{Conn: serveConn, stater: stater}
+		}
+		if handler != nil {
+			serveConn, requestScheme = preserveHTTP2Scheme(serveConn)
+		}
 	}
 	s.http2Server.ServeConn(serveConn, &http2.ServeConnOpts{
 		Context: ctx,
@@ -63,10 +69,11 @@ func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, 
 			MaxHeaderBytes: maxHeaderBytes,
 		},
 		Handler: &httpHandler{
-			server:    s,
-			handler:   handler,
-			source:    source,
-			plaintext: !isStater,
+			server:        s,
+			handler:       handler,
+			source:        source,
+			plaintext:     !isStater,
+			requestScheme: requestScheme,
 		},
 	})
 	if onClose != nil {
@@ -75,10 +82,11 @@ func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, 
 }
 
 type httpHandler struct {
-	server    *Server
-	handler   Handler
-	source    M.Socksaddr
-	plaintext bool
+	server        *Server
+	handler       Handler
+	source        M.Socksaddr
+	plaintext     bool
+	requestScheme func(*http.Request) string
 }
 
 func (h *httpHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
@@ -86,6 +94,12 @@ func (h *httpHandler) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	connectionSource := h.source
 	if !connectionSource.IsValid() {
 		connectionSource = M.ParseSocksaddr(request.RemoteAddr).Unwrap()
+	}
+	var scheme string
+	if h.requestScheme != nil && request.Method != http.MethodConnect {
+		// Take the observed scheme before any early return, so rejected
+		// requests do not leave it pending on the connection.
+		scheme = h.requestScheme(request)
 	}
 	var protocol string
 	if request.Method == http.MethodConnect {
@@ -132,7 +146,7 @@ func (h *httpHandler) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		}
 		return
 	}
-	h.serveForward(ctx, writer, request, source)
+	h.serveForward(ctx, writer, request, source, scheme)
 }
 
 func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWriter, request *http.Request, source M.Socksaddr) {
@@ -156,17 +170,20 @@ func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWrit
 	conn.CloseWrapper()
 }
 
-func (h *httpHandler) serveForward(ctx context.Context, writer http.ResponseWriter, request *http.Request, source M.Socksaddr) {
-	// golang.org/x/net/http2 (internal/httpcommon.NewServerRequest) and quic-go/http3 build the request
-	// URL from :path only; :scheme survives only as request.TLS, which x/net/http2 sets when :scheme is
-	// https and the served conn exposes ConnectionState, and http3 sets unless :scheme is http, so on a
-	// plaintext conn the scheme is unknowable.
-	if request.URL.Scheme == "" {
-		if h.plaintext {
-			h.server.logger.ErrorContext(ctx, "process connection from ", source, ": forward request over cleartext HTTP/2")
-			writer.WriteHeader(http.StatusBadRequest)
-			return
-		}
+func (h *httpHandler) serveForward(ctx context.Context, writer http.ResponseWriter, request *http.Request, source M.Socksaddr, scheme string) {
+	if h.plaintext {
+		h.server.logger.ErrorContext(ctx, "process connection from ", source, ": forward request over cleartext HTTP/2")
+		writer.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if h.requestScheme != nil {
+		// The HTTP/2 pseudo-header, not the TLS connection or the parsed path,
+		// determines the origin scheme.
+		request.URL.Scheme = scheme
+	} else if request.URL.Scheme == "" {
+		// golang.org/x/net/http2 (internal/httpcommon.NewServerRequest) and quic-go/http3 build the request
+		// URL from :path only; :scheme survives only as request.TLS, which x/net/http2 sets when :scheme is
+		// https and the served conn exposes ConnectionState, and http3 sets unless :scheme is http.
 		if request.TLS != nil {
 			request.URL.Scheme = "https"
 		} else {
