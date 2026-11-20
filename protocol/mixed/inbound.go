@@ -56,11 +56,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		udpTimeout:    udpTimeout,
 	}
 	inbound.server = http.NewServer(http.ServerOptions{
-		Authenticator: inbound.authenticator,
-		Logger:        logger,
-		HTTP1:         true,
-		HTTP2:         true,
-		UDP:           true,
+		Authenticator:      inbound.authenticator,
+		SnapshotRouteRules: adapter.RouteRulesSnapshot(router),
+		Logger:             logger,
+		HTTP1:              true,
+		HTTP2:              true,
+		UDP:                true,
 	})
 	if options.TLS != nil {
 		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{
