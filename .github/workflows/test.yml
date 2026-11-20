@@ -68,6 +68,10 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         working-directory: test
         run: go test -mod=readonly -race -count=1 -tags with_quic -timeout 5m -run '^(TestHTTPForward(UpdateUsers|UpdateRules|RuleSetReload|HTTPSRejectsUntrustedOrigin|HTTPSCertificateStore)|TestMASQUEServerDetour|TestRouterUpdateRules.*|TestQUICConcurrentUserUpdate|TestVLESSUpdateUsers|TestVMessUpdateUsers|TestSnellLargeUDP|TestSnellNATLargeUDP|TestSnellV[56]UDPResponseBoundary|TestSnellV5UDPConnectResponseBoundary|TestSnellUpdateUsers|TestSnellUpdateUsersReuse|TestSnellV6UpdateUsers|TestSnellV6UpdateUsersReuse|TestShadowTLSUpdateUsers|TestShadowTLSUpdateUsersReuse|TestShadowTLSSnellV6UpdateUsers|TestShadowTLSSnellV6UpdateUsersReuse|TestHysteriaSelf|TestHysteria2Self|TestTUICSelf)$' .
+      - name: Test MASQUE configuration without QUIC
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: test
+        run: go test -mod=readonly -count=1 -timeout 2m -run '^TestMASQUEClientQUICAvailability$' .
       - name: Race-test Snell UDP with low memory
         if: matrix.os == 'ubuntu-latest'
         working-directory: test

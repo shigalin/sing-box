@@ -34,7 +34,7 @@
 
 !!! note ""
 
-    You can ignore the JSON Array [] tag when the content is only one item
+    Each value in `headers` can be a string or an array of strings. Use an array for `advertise_routes`, even for a single prefix.
 
 ## Fields
 
@@ -72,11 +72,9 @@ Extra headers of HTTP request.
 
 HTTP version.
 
-Available values: `1`, `2`, `3`.
+Set to `1`, `2`, or `3` to select an HTTP version. If omitted or set to `0`, the default is `3`.
 
-`3` is used by default.
-
-When `2`, [QUIC Fields](#quic-fields) are replaced by [HTTP2 Fields](#http2-fields).
+On builds without QUIC support, an omitted or zero `version` selects `2` instead if `disable_version_fallback` is `false` (the default). Explicitly setting `version` to `3`, or using the default version with fallback disabled, requires QUIC support.
 
 ### disable_version_fallback
 
@@ -120,13 +118,13 @@ Allow the endpoint to be disconnected when necessary.
 
 ## HTTP2 Fields
 
-When `version` is `2`.
+Use these fields when `version` is explicitly set to `2`. When the [QUIC field set](#quic-fields) is used, its shared HTTP/2 settings also apply if the client falls back to HTTP/2.
 
 See [HTTP2 Fields](/configuration/shared/http2/) for details.
 
 ## QUIC Fields
 
-When `version` is `3` (default).
+The configuration accepts these fields if `version` is omitted or set to `0` or `3`, even on builds without QUIC support. QUIC-only settings have no effect when HTTP/3 is not used.
 
 See [QUIC Fields](/configuration/shared/quic/) for details.
 
