@@ -14,15 +14,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/inbound"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/masque"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
+	"github.com/sagernet/sing/service"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,6 +162,107 @@ func masqueInstanceOptions(endpointType string, endpointOptions any, proxyPort u
 				},
 			},
 		},
+	}
+}
+
+type masqueDetourInbound struct {
+	inbound.Adapter
+	network  string
+	metadata adapter.InboundContext
+}
+
+func (i *masqueDetourInbound) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+
+func (i *masqueDetourInbound) NewConnection(_ context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	i.network = N.NetworkTCP
+	i.metadata = metadata
+	onClose(conn.Close())
+}
+
+func (i *masqueDetourInbound) NewPacketConnection(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	i.network = N.NetworkUDP
+	i.metadata = metadata
+	onClose(conn.Close())
+}
+
+func TestMASQUEServerDetour(t *testing.T) {
+	const inboundTag = "detour-in"
+	for _, testCase := range []struct {
+		name    string
+		detour  string
+		verdict tun.FlowAction
+	}{
+		{"detour", inboundTag, tun.ActionAccept},
+		{"no-detour", "", tun.ActionReject},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := include.Context(t.Context())
+			detour := &masqueDetourInbound{Adapter: inbound.NewAdapter("test-detour", inboundTag)}
+			registry := service.FromContext[adapter.InboundRegistry](ctx).(*inbound.Registry)
+			inbound.Register(registry, detour.Type(), func(context.Context, adapter.Router, log.ContextLogger, string, struct{}) (adapter.Inbound, error) {
+				return detour, nil
+			})
+			instance, err := box.New(box.Options{
+				Context: ctx,
+				Options: option.Options{
+					Inbounds: []option.Inbound{{Type: detour.Type(), Tag: inboundTag}},
+					Endpoints: []option.Endpoint{{Type: C.TypeMASQUEServer, Tag: "masque", Options: &option.MASQUEServerEndpointOptions{
+						ListenOptions: option.ListenOptions{Detour: testCase.detour},
+						Version:       []int{1},
+						Address:       []netip.Prefix{netip.MustParsePrefix(masqueServerAddress + "/24")},
+					}}},
+					Route: &option.RouteOptions{Rules: []option.Rule{{DefaultOptions: option.DefaultRule{
+						RawDefaultRule: option.RawDefaultRule{Inbound: []string{"masque"}},
+						RuleAction: option.RuleAction{
+							Action:        C.RuleActionTypeReject,
+							RejectOptions: option.RejectActionOptions{Method: C.RuleActionRejectMethodDefault},
+						},
+					}}}},
+				},
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { instance.Close() })
+			endpoint, loaded := instance.Endpoint().Get("masque")
+			require.True(t, loaded)
+			server := endpoint.(*masque.ServerEndpoint)
+			source := M.ParseSocksaddr("10.8.0.2:12345")
+			destination := M.ParseSocksaddr(masqueSiteAddress + ":1234")
+			for _, network := range []struct {
+				name     string
+				protocol uint8
+			}{
+				{N.NetworkTCP, uint8(header.TCPProtocolNumber)},
+				{N.NetworkUDP, uint8(header.UDPProtocolNumber)},
+			} {
+				t.Run(network.name, func(t *testing.T) {
+					verdict := server.JudgeFlow(network.protocol, source.AddrPort(), destination.AddrPort(), nil)
+					assert.Equal(t, testCase.verdict, verdict.Action, "pre-match verdict")
+
+					conn, peer := net.Pipe()
+					defer peer.Close()
+					defer conn.Close()
+					var closed bool
+					var closeErr error
+					onClose := func(err error) { closed, closeErr = true, err }
+					if network.name == N.NetworkTCP {
+						server.NewConnectionEx(t.Context(), conn, source, destination, onClose)
+					} else {
+						server.NewPacketConnectionEx(t.Context(), bufio.NewUnbindPacketConnWithAddr(conn, destination), source, destination, onClose)
+					}
+					require.True(t, closed)
+					if testCase.detour == "" {
+						require.Error(t, closeErr)
+						require.Empty(t, detour.network)
+						return
+					}
+					require.NoError(t, closeErr)
+					require.Equal(t, network.name, detour.network)
+					require.Equal(t, "masque", detour.metadata.LastInbound)
+					require.Equal(t, source, detour.metadata.Source)
+					require.Equal(t, destination, detour.metadata.Destination)
+				})
+			}
+		})
 	}
 }
 

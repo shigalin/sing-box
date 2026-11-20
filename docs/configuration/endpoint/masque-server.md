@@ -41,6 +41,8 @@
 
 See [Listen Fields](/configuration/shared/listen/) for details. `udp_timeout` is part of the [UDP NAT Fields](#udp-nat-fields) below.
 
+`detour` applies to tunneled TCP and UDP connections handled by the router. When `system` is enabled, packets delivered directly to the system TUN interface do not go through the detour.
+
 ## Fields
 
 ### version
