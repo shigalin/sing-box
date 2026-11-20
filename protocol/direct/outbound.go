@@ -207,7 +207,7 @@ func (h *Outbound) ListenPacketWithDestination(ctx context.Context, destination 
 		return nil, netip.Addr{}, err
 	}
 	packetConn := iponly.NewPacketConn(h.logger, conn)
-	if destinationAddress.IsValid() && !metadata.UDPDisableDomainUnmapping {
+	if destinationAddress.IsValid() && !metadata.UDPDisableDomainUnmapping && !metadata.FakeIP && !metadata.RouteOriginalDestination.IsValid() {
 		return bufio.NewNATPacketConn(packetConn, M.SocksaddrFrom(destinationAddress, destination.Port), destination), netip.Addr{}, nil
 	}
 	return packetConn, destinationAddress, nil

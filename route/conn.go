@@ -271,37 +271,52 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	if spliced {
 		return
 	}
-	if destinationAddress.IsValid() {
-		var originDestination M.Socksaddr
-		if metadata.RouteOriginalDestination.IsValid() {
-			originDestination = metadata.RouteOriginalDestination
-		} else {
-			originDestination = metadata.Destination
+	destination := metadata.Destination
+	originDestination := metadata.RouteOriginalDestination
+	if fakeIPConn, isFakeIP := conn.(*fakeIPNATPacketConn); isFakeIP {
+		if destinationAddress.IsValid() {
+			fakeIPConn.UpdateDestination(destinationAddress)
 		}
+		// The FakeIP wrapper applies the override while it still sees the synthetic address.
+		originDestination = M.Socksaddr{}
+	} else if destinationAddress.IsValid() {
+		resolvedDestination := M.SocksaddrFrom(destinationAddress, destination.Port)
 		if natConn, loaded := common.Cast[bufio.NATPacketConn](conn); loaded {
 			natConn.UpdateDestination(destinationAddress)
-		} else {
-			destination := M.SocksaddrFrom(destinationAddress, metadata.Destination.Port)
-			if metadata.Destination != destination {
-				if metadata.UDPDisableDomainUnmapping {
-					remotePacketConn = bufio.NewUnidirectionalNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
-				} else {
-					remotePacketConn = bufio.NewNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
+			// The inbound NAT already translates the address. Apply any port override separately.
+			destination = resolvedDestination
+			if originDestination.IsValid() {
+				originDestination = M.SocksaddrFrom(destinationAddress, originDestination.Port)
+			}
+		} else if destination != resolvedDestination {
+			if originDestination.IsValid() {
+				destination = originDestination
+				originDestination = M.Socksaddr{}
+			}
+			if destination.Port != resolvedDestination.Port {
+				remotePacketConn = &packetAddressNATConn{
+					NetPacketConn:  bufio.NewPacketConn(remotePacketConn),
+					origin:         destination,
+					destination:    resolvedDestination,
+					unidirectional: metadata.UDPDisableDomainUnmapping,
 				}
-			} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
-				remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+			} else if metadata.UDPDisableDomainUnmapping {
+				remotePacketConn = bufio.NewUnidirectionalNATPacketConn(bufio.NewPacketConn(remotePacketConn), resolvedDestination, destination)
+			} else {
+				remotePacketConn = bufio.NewNATPacketConn(bufio.NewPacketConn(remotePacketConn), resolvedDestination, destination)
 			}
 		}
-	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
-		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+	}
+	if originDestination.IsValid() && originDestination != destination {
+		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
 	}
 	if udpTimeout > 0 {
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
 	}
-	destination := bufio.NewPacketConn(remotePacketConn)
+	remote := bufio.NewPacketConn(remotePacketConn)
 	var done atomic.Bool
-	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
-	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
+	go m.packetConnectionCopy(ctx, conn, remote, false, &done, onClose)
+	go m.packetConnectionCopy(ctx, remote, conn, true, &done, onClose)
 }
 
 func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {

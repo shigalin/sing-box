@@ -248,6 +248,11 @@ func (m *ConnectionManager) splicePacketConnection(ctx context.Context, conn N.P
 	source := conn
 	fakeIPConn, isFakeIP := conn.(*fakeIPNATPacketConn)
 	if isFakeIP {
+		// A port override in the splice path matches one exact endpoint. The FakeIP
+		// wrapper must also translate the synthetic IP on the other ports.
+		if metadata.OriginDestination.Port != metadata.Destination.Port {
+			return conn, false
+		}
 		source = fakeIPConn.NetPacketConn
 	}
 	spliceSource, isSpliceSource := unwrapSpliceSource(source)
