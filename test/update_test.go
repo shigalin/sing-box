@@ -742,6 +742,33 @@ func TestRouterUpdateRulesWithDNSRuleSet(t *testing.T) {
 	requireTCPFails(t, updateClientPortA)
 }
 
+// TestRouterUpdateRulesDNSHeldProcessRuleSet checks that processes are still
+// looked up after a rule-set with a process rule was replaced by one without:
+// DNS rules keep matching against the object they resolved at start.
+func TestRouterUpdateRulesDNSHeldProcessRuleSet(t *testing.T) {
+	dir := t.TempDir()
+	processPath := filepath.Join(dir, "process.json")
+	plainPath := filepath.Join(dir, "plain.json")
+	require.NoError(t, os.WriteFile(processPath, []byte(`{"version":1,"rules":[{"process_name":["sing-box-test"]}]}`), 0o644))
+	require.NoError(t, os.WriteFile(plainPath, []byte(`{"version":1,"rules":[{"port":[1]}]}`), 0o644))
+
+	instance := startInstance(t, option.Options{
+		DNS:       dnsRuleSetOptions("shared"),
+		Outbounds: []option.Outbound{{Type: C.TypeDirect}},
+		Route: &option.RouteOptions{
+			RuleSet: []option.RuleSet{localRuleSet("shared", processPath)},
+		},
+	})
+	router := instance.Router()
+	held := routerRuleSet(t, router, "shared")
+	require.True(t, router.NeedFindProcess())
+
+	require.NoError(t, router.UpdateRules(nil, []option.RuleSet{localRuleSet("shared", plainPath)}))
+	require.NotSame(t, held, routerRuleSet(t, router, "shared"))
+	require.True(t, held.Metadata().ContainsProcessRule)
+	require.True(t, router.NeedFindProcess(), "the rule-set DNS rules hold still needs process information")
+}
+
 // TestRouterUpdateRulesConcurrent checks that updates can race with each
 // other and with rule-set lookups, and that a closed router refuses them.
 func TestRouterUpdateRulesConcurrent(t *testing.T) {
