@@ -2,6 +2,46 @@
 icon: material/arrange-bring-forward
 ---
 
+## 1.15.0
+
+### Migrate TUN stack
+
+Since 1.15.0, sing-tun uses its own TCP/IP stack, with substantial improvements over all previous
+implementations in peak performance, energy efficiency, and memory usage.
+Remove the `stack` option to use it.
+
+The `stack` option is deprecated in sing-box 1.15.0 and will be removed in sing-box 1.17.0.
+
+The `gvisor` and `mixed` stacks require the `with_gvisor` [build tag](/installation/build-from-source/#build-tags),
+which is no longer included by default, so configurations using them must be migrated to run on official builds.
+
+=== ":material-card-remove: Deprecated"
+
+    ```json
+    {
+      "inbounds": [
+        {
+          "type": "tun",
+          "address": ["172.18.0.1/30"],
+          "stack": "system"
+        }
+      ]
+    }
+    ```
+
+=== ":material-card-multiple: Migrated"
+
+    ```json
+    {
+      "inbounds": [
+        {
+          "type": "tun",
+          "address": ["172.18.0.1/30"]
+        }
+      ]
+    }
+    ```
+
 ## 1.14.0
 
 ### Migrate the macOS standalone client data
@@ -771,7 +811,7 @@ The legacy outbound DNS rules are deprecated and can be replaced by new domain r
 
     [DNS rule](/configuration/dns/rule/#outbound) /
     [Dial Fields](/configuration/shared/dial/#domain_resolver) /
-    [Route](/configuration/route/#domain_resolver)
+    [Route](/configuration/route/#default_domain_resolver)
 
 === ":material-card-remove: Deprecated"
 

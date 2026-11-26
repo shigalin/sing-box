@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -19,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -59,6 +62,8 @@ func (m *ConnectionManager) Start(stage adapter.StartStage, scope *adapter.Scope
 }
 
 func (m *ConnectionManager) Count() int {
+	m.access.Lock()
+	defer m.access.Unlock()
 	return m.connections.Len()
 }
 
@@ -78,25 +83,27 @@ func (m *ConnectionManager) CloseAll() {
 }
 
 func (m *ConnectionManager) TrackConn(conn net.Conn) net.Conn {
-	m.access.Lock()
-	element := m.connections.PushBack(conn)
-	m.access.Unlock()
-	return &trackedConn{
-		Conn:    conn,
-		manager: m,
-		element: element,
+	tracked := &trackedConn{
+		Conn:        conn,
+		socketOwner: socketOwner{original: conn},
+		manager:     m,
 	}
+	m.access.Lock()
+	tracked.element = m.connections.PushBack(tracked)
+	m.access.Unlock()
+	return tracked
 }
 
 func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn {
-	m.access.Lock()
-	element := m.connections.PushBack(conn)
-	m.access.Unlock()
-	return &trackedPacketConn{
-		PacketConn: conn,
-		manager:    m,
-		element:    element,
+	tracked := &trackedPacketConn{
+		NetPacketConn: bufio.NewPacketConn(conn),
+		socketOwner:   socketOwner{original: conn},
+		manager:       m,
 	}
+	m.access.Lock()
+	tracked.element = m.connections.PushBack(tracked)
+	m.access.Unlock()
+	return tracked
 }
 
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -105,8 +112,10 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		remoteConn net.Conn
 		err        error
 	)
-	if len(metadata.DestinationAddresses) > 0 || metadata.Destination.IsIP() {
-		remoteConn, err = dialer.DialSerialNetwork(ctx, this, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
+	if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
+		remoteConn, err = parallelDialer.DialParallelNetwork(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
+	} else if len(metadata.DestinationAddresses) > 0 {
+		remoteConn, err = N.DialSerial(ctx, this, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
 	} else {
 		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
 	}
@@ -122,7 +131,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 			dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 		}
 		err = E.Cause(err, "open connection to ", remoteString, dialerString)
-		m.deleteURLTestHistory(metadata.OutboundChain)
+		m.deleteURLTestHistory(metadata.OutboundChain, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		m.logger.ErrorContext(ctx, err)
 		return
@@ -134,6 +143,19 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		m.logger.ErrorContext(ctx, err)
 		return
+	}
+	if !metadata.TLSFragment && !metadata.TLSRecordFragment && metadata.TLSSpoof == "" {
+		var spliced bool
+		spliced, err = m.spliceConnection(ctx, conn, remoteConn, onClose)
+		if err != nil {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			remoteConn.Close()
+			m.logger.ErrorContext(ctx, err)
+			return
+		}
+		if spliced {
+			return
+		}
 	}
 	if metadata.TLSFragment || metadata.TLSRecordFragment {
 		remoteConn = tf.NewConn(remoteConn, ctx, metadata.TLSFragment, metadata.TLSRecordFragment, metadata.TLSFragmentFallbackDelay)
@@ -149,15 +171,20 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		}
 		remoteConn = spoofConn
 	}
-	serverFirst := sniff.Skip(&metadata)
 	var done atomic.Bool
-	if m.kickWriteHandshake(ctx, conn, remoteConn, serverFirst, false, &done, onClose) {
+	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
 		return
 	}
-	if m.kickWriteHandshake(ctx, remoteConn, conn, serverFirst, true, &done, onClose) {
+	waitPayload := !sniff.Skip(&metadata) && !E.IsTimeout(metadata.SniffError)
+	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose)
+	if closed {
 		return
 	}
-	go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
+	if sourceEOF {
+		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, onClose)
+	} else {
+		go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
+	}
 	go m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose)
 }
 
@@ -170,19 +197,10 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		err                error
 	)
 	if metadata.UDPConnect {
-		parallelDialer, isParallelDialer := this.(dialer.ParallelInterfaceDialer)
-		if len(metadata.DestinationAddresses) > 0 {
-			if isParallelDialer {
-				remoteConn, err = dialer.DialSerialNetwork(ctx, parallelDialer, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
-			} else {
-				remoteConn, err = N.DialSerial(ctx, this, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses)
-			}
-		} else if metadata.Destination.IsIP() {
-			if isParallelDialer {
-				remoteConn, err = dialer.DialSerialNetwork(ctx, parallelDialer, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
-			} else {
-				remoteConn, err = this.DialContext(ctx, N.NetworkUDP, metadata.Destination)
-			}
+		if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
+			remoteConn, err = parallelDialer.DialParallelNetwork(ctx, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
+		} else if len(metadata.DestinationAddresses) > 0 {
+			remoteConn, err = N.DialSerial(ctx, this, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses)
 		} else {
 			remoteConn, err = this.DialContext(ctx, N.NetworkUDP, metadata.Destination)
 		}
@@ -198,7 +216,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "open packet connection to ", remoteString, dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain)
+			m.deleteURLTestHistory(metadata.OutboundChain, err)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -209,8 +227,10 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			destinationAddress = connRemoteAddr
 		}
 	} else {
-		if len(metadata.DestinationAddresses) > 0 {
-			remotePacketConn, destinationAddress, err = dialer.ListenSerialNetworkPacket(ctx, this, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
+		if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
+			remotePacketConn, destinationAddress, err = parallelDialer.ListenSerialNetworkPacket(ctx, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
+		} else if len(metadata.DestinationAddresses) > 0 {
+			remotePacketConn, destinationAddress, err = N.ListenSerial(ctx, this, metadata.Destination, metadata.DestinationAddresses)
 		} else if packetDialer, withDestination := this.(dialer.PacketDialerWithDestination); withDestination {
 			remotePacketConn, destinationAddress, err = packetDialer.ListenPacketWithDestination(ctx, metadata.Destination)
 		} else {
@@ -221,11 +241,14 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
-			err = E.Cause(err, "listen packet connection using ", dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain)
+			err = E.Cause(err, "listen packet connection", dialerString)
+			m.deleteURLTestHistory(metadata.OutboundChain, err)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
+		}
+		if destinationAddress == metadata.Destination.Addr {
+			destinationAddress = netip.Addr{}
 		}
 	}
 	err = N.ReportPacketConnHandshakeSuccess(conn, remotePacketConn)
@@ -234,6 +257,18 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		remotePacketConn.Close()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		m.logger.ErrorContext(ctx, err)
+		return
+	}
+	udpTimeout := packetTimeout(&metadata)
+	var (
+		spliceRemote any = remotePacketConn
+		spliced      bool
+	)
+	if remoteConn != nil {
+		spliceRemote = remoteConn
+	}
+	conn, spliced = m.splicePacketConnection(ctx, conn, spliceRemote, &metadata, destinationAddress, udpTimeout, onClose)
+	if spliced {
 		return
 	}
 	if destinationAddress.IsValid() {
@@ -260,18 +295,6 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
 		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
 	}
-	var udpTimeout time.Duration
-	if metadata.UDPTimeout > 0 {
-		udpTimeout = metadata.UDPTimeout
-	} else {
-		protocol := metadata.Protocol
-		if protocol == "" {
-			protocol = C.PortProtocols[metadata.Destination.Port]
-		}
-		if protocol != "" {
-			udpTimeout = C.ProtocolTimeouts[protocol]
-		}
-	}
 	if udpTimeout > 0 {
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
 	}
@@ -281,17 +304,29 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
 }
 
-func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound) {
-	if slices.ContainsFunc(chain, func(it adapter.Outbound) bool {
-		_, isURLTestGroup := it.(adapter.URLTestGroup)
-		return isURLTestGroup
-	}) {
-		m.urlTestHistory.DeleteURLTestHistory(chain[len(chain)-1].Tag())
+func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {
+	if E.IsClosedOrCanceled(err) {
+		return
+	}
+	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
+		group, isURLTestGroup := it.(adapter.URLTestGroup)
+		return group, isURLTestGroup
+	})
+	if len(urlTestGroups) == 0 {
+		return
+	}
+	m.urlTestHistory.DeleteURLTestHistory(chain[len(chain)-1].Tag())
+	for _, group := range slices.Backward(urlTestGroups) {
+		group.PerformUpdateCheck()
 	}
 }
 
 func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
 	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
+	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
+}
+
+func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
 	if err != nil {
 		common.Close(source, destination)
 	} else {
@@ -331,49 +366,60 @@ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn,
 	}
 }
 
-func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, serverFirst bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) bool {
+func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool) {
 	if !N.NeedHandshakeForWrite(destination) {
-		return false
+		return false, false
 	}
+	sourceReader, readCounters := N.UnwrapCountReader(source, nil)
+	destinationWriter, writeCounters := N.UnwrapCountWriter(destination, nil)
 	var (
-		err          error
-		wrotePayload bool
+		payload   *buf.Buffer
+		sourceEOF bool
+		err       error
 	)
-	if serverFirst {
-		_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
-		_, err = destination.Write(nil)
-		_ = destination.SetWriteDeadline(time.Time{})
-	} else {
-		var cachedBuffer *buf.Buffer
-		sourceReader, readCounters := N.UnwrapCountReader(source, nil)
-		destinationWriter, writeCounters := N.UnwrapCountWriter(destination, nil)
-		if cachedReader, ok := sourceReader.(N.CachedReader); ok {
-			cachedBuffer = cachedReader.ReadCached()
+	if cachedReader, ok := sourceReader.(N.CachedReader); ok {
+		payload = cachedReader.ReadCached()
+	}
+	if payload == nil && waitPayload && source.SetReadDeadline(time.Now().Add(C.ReadPayloadTimeout)) == nil {
+		sourceReader, readCounters = N.UnwrapCountReader(source, nil)
+		payload = buf.NewPacket()
+		_, err = payload.ReadOnceFrom(sourceReader)
+		_ = source.SetReadDeadline(time.Time{})
+		if errors.Is(err, io.EOF) {
+			sourceEOF = true
+			err = nil
+		} else if E.IsTimeout(err) {
+			err = nil
+		} else if err != nil {
+			err = E.Cause(err, "read payload")
 		}
-		if cachedBuffer != nil {
-			wrotePayload = true
-			dataLen := cachedBuffer.Len()
-			_, err = destinationWriter.Write(cachedBuffer.Bytes())
-			cachedBuffer.Release()
-			if err == nil {
-				for _, counter := range readCounters {
-					counter(int64(dataLen))
-				}
-				for _, counter := range writeCounters {
-					counter(int64(dataLen))
-				}
+		if err != nil || payload.IsEmpty() {
+			payload.Release()
+			payload = nil
+		}
+	}
+	switch {
+	case err != nil:
+	case payload != nil:
+		dataLen := payload.Len()
+		_, err = destinationWriter.Write(payload.Bytes())
+		payload.Release()
+		if err == nil {
+			for _, counter := range readCounters {
+				counter(int64(dataLen))
 			}
-		} else {
-			_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
-			_, err = destinationWriter.Write(nil)
-			_ = destination.SetWriteDeadline(time.Time{})
+			for _, counter := range writeCounters {
+				counter(int64(dataLen))
+			}
+			return false, sourceEOF
 		}
-	}
-	if err == nil {
-		return false
-	}
-	if !wrotePayload && (E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err)) {
-		return false
+	default:
+		_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
+		_, err = destinationWriter.Write(nil)
+		_ = destination.SetWriteDeadline(time.Time{})
+		if err == nil || E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err) {
+			return false, sourceEOF
+		}
 	}
 	if !done.Swap(true) {
 		if onClose != nil {
@@ -386,7 +432,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 	} else {
 		m.logger.ErrorContext(ctx, "connection download handshake: ", err)
 	}
-	return true
+	return true, false
 }
 
 func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.PacketReader, destination N.PacketWriter, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
@@ -416,16 +462,70 @@ func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.P
 	common.Close(source, destination)
 }
 
+type socketOwner struct {
+	access   sync.Mutex
+	original io.Closer
+	owner    io.Closer
+	closed   bool
+}
+
+func (o *socketOwner) Attach(closer io.Closer) (io.Closer, bool) {
+	o.access.Lock()
+	defer o.access.Unlock()
+	if o.closed || o.owner != nil {
+		return nil, false
+	}
+	o.owner = closer
+	return o.original, true
+}
+
+func (o *socketOwner) detach() bool {
+	o.access.Lock()
+	defer o.access.Unlock()
+	o.owner = nil
+	return o.closed
+}
+
+func (o *socketOwner) close() bool {
+	o.access.Lock()
+	o.closed = true
+	owner := o.owner
+	o.access.Unlock()
+	if owner == nil {
+		return false
+	}
+	owner.Close()
+	return true
+}
+
 type trackedConn struct {
 	net.Conn
+	socketOwner
 	manager *ConnectionManager
 	element *list.Element[io.Closer]
+}
+
+func (c *trackedConn) SyscallConn() (syscall.RawConn, error) {
+	syscallConn, isSyscallConn := c.Conn.(syscall.Conn)
+	if !isSyscallConn {
+		return nil, os.ErrInvalid
+	}
+	return syscallConn.SyscallConn()
+}
+
+func (c *trackedConn) Detach() {
+	if c.socketOwner.detach() {
+		c.Conn.Close()
+	}
 }
 
 func (c *trackedConn) Close() error {
 	c.manager.access.Lock()
 	c.manager.connections.Remove(c.element)
 	c.manager.access.Unlock()
+	if c.socketOwner.close() {
+		return nil
+	}
 	return c.Conn.Close()
 }
 
@@ -442,20 +542,38 @@ func (c *trackedConn) WriterReplaceable() bool {
 }
 
 type trackedPacketConn struct {
-	net.PacketConn
+	N.NetPacketConn
+	socketOwner
 	manager *ConnectionManager
 	element *list.Element[io.Closer]
+}
+
+func (c *trackedPacketConn) SyscallConn() (syscall.RawConn, error) {
+	syscallConn, isSyscallConn := c.NetPacketConn.(syscall.Conn)
+	if !isSyscallConn {
+		return nil, os.ErrInvalid
+	}
+	return syscallConn.SyscallConn()
+}
+
+func (c *trackedPacketConn) Detach() {
+	if c.socketOwner.detach() {
+		c.NetPacketConn.Close()
+	}
 }
 
 func (c *trackedPacketConn) Close() error {
 	c.manager.access.Lock()
 	c.manager.connections.Remove(c.element)
 	c.manager.access.Unlock()
-	return c.PacketConn.Close()
+	if c.socketOwner.close() {
+		return nil
+	}
+	return c.NetPacketConn.Close()
 }
 
 func (c *trackedPacketConn) Upstream() any {
-	return bufio.NewPacketConn(c.PacketConn)
+	return c.NetPacketConn
 }
 
 func (c *trackedPacketConn) ReaderReplaceable() bool {
@@ -465,3 +583,8 @@ func (c *trackedPacketConn) ReaderReplaceable() bool {
 func (c *trackedPacketConn) WriterReplaceable() bool {
 	return true
 }
+
+var (
+	_ tun.SpliceSocket = (*trackedConn)(nil)
+	_ tun.SpliceSocket = (*trackedPacketConn)(nil)
+)

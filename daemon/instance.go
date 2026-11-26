@@ -96,7 +96,7 @@ func (s *StartedService) newInstance(ctx context.Context, profileContent string,
 	if overrideOptions != nil {
 		for _, inbound := range options.Inbounds {
 			if tunInboundOptions, isTUN := inbound.Options.(*option.TunInboundOptions); isTUN {
-				tunInboundOptions.AutoRedirect = overrideOptions.AutoRedirect
+				tunInboundOptions.AutoRedirect = overrideOptions.AutoRedirect && tunInboundOptions.AutoRoute
 				tunInboundOptions.IncludePackage = append(tunInboundOptions.IncludePackage, overrideOptions.IncludePackage...)
 				tunInboundOptions.ExcludePackage = append(tunInboundOptions.ExcludePackage, overrideOptions.ExcludePackage...)
 				break
@@ -194,6 +194,10 @@ func (i *Instance) registerPowerReport(ctx context.Context, reloading bool) {
 			recorder.RecordPauseEvent(event)
 		}
 	})
+}
+
+func (i *Instance) Context() context.Context {
+	return i.ctx
 }
 
 func (i *Instance) Box() *box.Box {

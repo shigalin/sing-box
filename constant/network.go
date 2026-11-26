@@ -5,6 +5,11 @@ import (
 	F "github.com/sagernet/sing/common/format"
 )
 
+const (
+	UDPSocketBufferSize = 8 << 20
+	ICMPFlowMax         = 1024
+)
+
 type InterfaceType uint8
 
 const (

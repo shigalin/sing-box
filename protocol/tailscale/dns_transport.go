@@ -1,4 +1,4 @@
-//go:build with_gvisor
+//go:build with_tailscale
 
 package tailscale
 
@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/sagernet/sing/service"
 	nDNS "github.com/sagernet/tailscale/net/dns"
 	nDNSResolver "github.com/sagernet/tailscale/net/dns/resolver"
+	"github.com/sagernet/tailscale/net/tsaddr"
 	"github.com/sagernet/tailscale/types/dnstype"
 	"github.com/sagernet/tailscale/util/dnsname"
 	"github.com/sagernet/tailscale/wgengine/router"
@@ -57,6 +59,7 @@ type DNSTransport struct {
 	routes                 map[string][]adapter.DNSTransport
 	magicHosts             nDNSResolver.MagicDNSHosts
 	domains                tailnetDomains
+	serverAddresses        []netip.Addr
 	defaultResolvers       []adapter.DNSTransport
 	resolverScope          *adapter.Scope
 }
@@ -101,6 +104,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 		t.routes = nil
 		t.magicHosts = nil
 		t.domains = tailnetDomains{}
+		t.serverAddresses = nil
 		t.defaultResolvers = nil
 		t.resolverScope = nil
 		t.access.Unlock()
@@ -110,6 +114,10 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 		return nil
 	})
 	return nil
+}
+
+func (t *DNSTransport) References() ([]string, []string) {
+	return []string{t.endpointTag}, nil
 }
 
 func (t *DNSTransport) Reset() {
@@ -136,6 +144,7 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
 	})
 	resolverScope := adapter.NewScope(t.ctx, t.logger)
 	routes := make(map[string][]adapter.DNSTransport)
+	var serverAddresses []netip.Addr
 	for domain, resolvers := range dnsConfig.Routes {
 		var myResolvers []adapter.DNSTransport
 		for _, resolver := range resolvers {
@@ -144,6 +153,10 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
 				return E.Errors(err, resolverScope.Close())
 			}
 			myResolvers = append(myResolvers, myResolver)
+			serverAddrPort, isIPResolver := resolver.IPPort()
+			if isIPResolver {
+				serverAddresses = append(serverAddresses, serverAddrPort.Addr())
+			}
 		}
 		routes[mDNS.CanonicalName(domain.WithTrailingDot())] = myResolvers
 	}
@@ -155,6 +168,10 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
 			return E.Errors(err, resolverScope.Close())
 		}
 		defaultResolvers = append(defaultResolvers, myResolver)
+		serverAddrPort, isIPResolver := resolver.IPPort()
+		if isIPResolver {
+			serverAddresses = append(serverAddresses, serverAddrPort.Addr())
+		}
 	}
 
 	t.access.Lock()
@@ -163,6 +180,7 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
 	t.routes = routes
 	t.magicHosts = t.endpoint.server.ExportLocalBackend().ExportMagicDNSHosts()
 	t.domains = domains
+	t.serverAddresses = common.Uniq(serverAddresses)
 	t.defaultResolvers = defaultResolvers
 	t.resolverScope = resolverScope
 	t.access.Unlock()
@@ -275,6 +293,18 @@ func buildRoutePrefixes(routeConfig *router.Config) []netip.Prefix {
 
 func (t *DNSTransport) Raw() bool {
 	return true
+}
+
+func (t *DNSTransport) ServerAddresses() []netip.Addr {
+	t.access.RLock()
+	defer t.access.RUnlock()
+	return t.serverAddresses
+}
+
+func (t *DNSTransport) SearchDomains() []string {
+	t.access.RLock()
+	defer t.access.RUnlock()
+	return t.domains.searchDomains
 }
 
 func (t *DNSTransport) PreferredDomain(domain string) bool {
@@ -490,15 +520,19 @@ func (t *DNSTransport) exchangeOnce(ctx context.Context, message *mDNS.Msg, allo
 }
 
 func lookupHosts(hosts map[string][]netip.Addr, magicHosts nDNSResolver.MagicDNSHosts, name string) ([]netip.Addr, bool) {
+	fqdn, err := dnsname.ToFQDN(name)
+	if err != nil {
+		return nil, false
+	}
+	viaAddress, isVia := lookupViaHost(fqdn)
+	if isVia {
+		return []netip.Addr{viaAddress}, true
+	}
 	addresses, loaded := hosts[name]
 	if loaded {
 		return addresses, true
 	}
 	if magicHosts == nil {
-		return nil, false
-	}
-	fqdn, err := dnsname.ToFQDN(name)
-	if err != nil {
 		return nil, false
 	}
 	addresses, loaded = magicHosts.LookupHost(fqdn)
@@ -511,6 +545,26 @@ func lookupHosts(hosts map[string][]netip.Addr, magicHosts nDNSResolver.MagicDNS
 		}
 	}
 	return nil, false
+}
+
+// Tailscale's resolver answers <a-b-c-d>-via-<site ID>, bare or under ts.net or
+// tailscale.net, with its 4via6 address ahead of hosts and routes.
+func lookupViaHost(fqdn dnsname.FQDN) (netip.Addr, bool) {
+	firstLabel, parent, _ := strings.Cut(fqdn.WithoutTrailingDot(), ".")
+	addressLabel, siteIDLabel, isVia := strings.Cut(firstLabel, "-via-")
+	if !isVia || parent != "" && !dnsname.HasSuffix(parent, "ts.net") && !dnsname.HasSuffix(parent, "tailscale.net") {
+		return netip.Addr{}, false
+	}
+	address, err := netip.ParseAddr(strings.ReplaceAll(addressLabel, "-", "."))
+	if err != nil || !address.Is4() {
+		return netip.Addr{}, false
+	}
+	siteID, err := strconv.ParseUint(siteIDLabel, 0, 32)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	viaPrefix := common.Must1(tsaddr.MapVia(uint32(siteID), netip.PrefixFrom(address, 32)))
+	return viaPrefix.Addr(), true
 }
 
 func resolverExchangers(resolvers []adapter.DNSTransport, message *mDNS.Msg) []transport.AsyncExchanger {
@@ -566,3 +620,8 @@ func (t *DNSTransport) routePrefixesSnapshot() []netip.Prefix {
 	defer t.access.RUnlock()
 	return append([]netip.Prefix(nil), t.routePrefixes...)
 }
+
+var (
+	_ adapter.DNSTransportWithPreferredDomain = (*DNSTransport)(nil)
+	_ adapter.DNSTransportWithConfiguration   = (*DNSTransport)(nil)
+)

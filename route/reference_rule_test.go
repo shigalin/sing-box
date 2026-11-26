@@ -44,11 +44,17 @@ func dnsRule(ruleType string, action string, server string) option.DNSRule {
 func TestCollectRuleReferencesImplicitType(t *testing.T) {
 	for _, ruleType := range []string{C.RuleTypeDefault, ""} {
 		var outbounds, transports []string
-		collectRuleReferences([]option.Rule{routeRule(ruleType, C.RuleActionTypeRoute, "proxy")}, "", &outbounds, &transports)
-		require.Equal(t, []string{"proxy"}, outbounds, "type=%q", ruleType)
+		rule := routeRule(ruleType, C.RuleActionTypeRoute, "proxy")
+		rule.DefaultOptions.PreferredBy = []string{"preferred-route"}
+		collectRuleReferences([]option.Rule{rule}, "", &outbounds, &transports)
+		require.Equal(t, []string{"preferred-route", "proxy"}, outbounds, "type=%q", ruleType)
 
+		outbounds = nil
 		transports = nil
-		collectDNSRuleReferences([]option.DNSRule{dnsRule(ruleType, C.RuleActionTypeRoute, "remote")}, "", &transports)
+		dns := dnsRule(ruleType, C.RuleActionTypeRoute, "remote")
+		dns.DefaultOptions.PreferredBy = []string{"preferred-dns"}
+		collectDNSRuleReferences([]option.DNSRule{dns}, "", &outbounds, &transports)
+		require.Equal(t, []string{"preferred-dns"}, outbounds, "type=%q", ruleType)
 		require.Equal(t, []string{"remote"}, transports, "type=%q", ruleType)
 	}
 }
@@ -73,8 +79,9 @@ func TestCollectRuleReferencesEmptyAction(t *testing.T) {
 	emptyDNS.DefaultOptions.RawDefaultDNSRule = option.RawDefaultDNSRule{}
 	require.Nil(t, R.NewDNSRuleAction(nil, emptyDNS.DefaultOptions.DNSRuleAction), "constructor must build no action for an empty Action")
 
+	outbounds = nil
 	transports = nil
-	shadowed = collectDNSRuleReferences([]option.DNSRule{emptyDNS, dnsRule(C.RuleTypeDefault, C.RuleActionTypeRoute, "remote")}, "", &transports)
+	shadowed = collectDNSRuleReferences([]option.DNSRule{emptyDNS, dnsRule(C.RuleTypeDefault, C.RuleActionTypeRoute, "remote")}, "", &outbounds, &transports)
 	require.False(t, shadowed, "an unconditional DNS rule without action must not shadow later rules")
 	require.Equal(t, []string{"remote"}, transports)
 }
