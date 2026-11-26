@@ -464,6 +464,13 @@ func (r *Router) updateRuleSetFindProcessLevel() {
 			break
 		}
 	}
+	// DNS rules retain the objects resolved at start even after replacement.
+	for _, ruleSet := range r.dnsRuleSets {
+		if level == process.FindLevelPath {
+			break
+		}
+		level = max(level, ruleSetFindProcessLevel(ruleSet))
+	}
 	r.ruleSetFindProcessLevel.Store(uint32(level))
 }
 
