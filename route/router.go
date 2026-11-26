@@ -73,6 +73,9 @@ type Router struct {
 	ruleSetOptions                map[string]option.RuleSet
 	ruleSetTags                   map[string]bool
 	dnsRuleSetTags                map[string]bool
+	// During publication this also covers the new rule-sets until their
+	// callbacks have been registered and their level has been refreshed.
+	updatedRulesFindProcessLevel atomic.Uint32
 	// dnsRuleSets holds, per tag, the rule-set the DNS rules resolved at
 	// start. DNS rules keep matching against that object, so it must stay
 	// alive with its content until the router is closed, even after
@@ -445,7 +448,7 @@ func (r *Router) NeedFindProcess() bool {
 }
 
 func (r *Router) findProcessLevel() process.FindLevel {
-	return max(r.staticFindProcessLevel, process.FindLevel(r.ruleSetFindProcessLevel.Load()))
+	return max(r.staticFindProcessLevel, process.FindLevel(r.updatedRulesFindProcessLevel.Load()), process.FindLevel(r.ruleSetFindProcessLevel.Load()))
 }
 
 func (r *Router) updateRuleSetFindProcessLevel() {
@@ -599,6 +602,7 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 		r.needFindNeighbor = r.needFindNeighbor || requirements.neighbor
 		r.hasUpdatableRuleSet = r.hasUpdatableRuleSet || hasUpdatableRuleSet
 	} else {
+		r.updatedRulesFindProcessLevel.Store(uint32(rulesFindProcessLevel(rules)))
 		for _, ruleSet := range createdRuleSets {
 			ruleSet.RegisterCallback(func(adapter.RuleSet) {
 				r.updateRuleSetFindProcessLevel()
