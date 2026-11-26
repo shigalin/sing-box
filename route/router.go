@@ -52,8 +52,9 @@ type Router struct {
 	ruleUpdateAccess sync.Mutex
 	// updateAccess serializes UpdateRules with itself and with the cleanups
 	// that close the rules and rule-sets, after which closed is set and
-	// updates are refused. ruleSetAccess guards ruleSetMap, which RuleSet
-	// reads while an update replaces it.
+	// updates are refused. ruleSetAccess guards ruleSetMap and ruleSets, which
+	// RuleSet and the rule-set update callbacks read while an update replaces
+	// them.
 	updateAccess sync.Mutex
 	closed       bool
 	// ruleRequirements is what the rules in effect need, see
@@ -450,8 +451,11 @@ func (r *Router) findProcessLevel() process.FindLevel {
 func (r *Router) updateRuleSetFindProcessLevel() {
 	r.ruleSetFindProcessLevelAccess.Lock()
 	defer r.ruleSetFindProcessLevelAccess.Unlock()
+	r.ruleSetAccess.RLock()
+	ruleSets := r.ruleSets
+	r.ruleSetAccess.RUnlock()
 	level := process.FindLevelNone
-	for _, ruleSet := range r.ruleSets {
+	for _, ruleSet := range ruleSets {
 		level = max(level, ruleSetFindProcessLevel(ruleSet))
 		if level == process.FindLevelPath {
 			break
@@ -584,7 +588,9 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 	r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
 	r.publishRules(newRules)
 	r.ruleOptions.Store(&rules)
+	r.ruleSetAccess.Lock()
 	r.ruleSets = newRuleSets
+	r.ruleSetAccess.Unlock()
 	r.ruleSetOptions = newRuleSetOptions
 	r.ruleRequirements = requirements
 	if !r.started {
