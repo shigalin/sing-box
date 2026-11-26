@@ -509,21 +509,34 @@ func TestRouterUpdateRules(t *testing.T) {
 	require.Same(t, blocking, ruleSet("blocked"))
 	requireTCPFails(t, updateClientPortA)
 
-	// Rules that are the first to need process information are rejected:
-	// nothing was set up at start to serve them.
-	// The rule leaves its type empty, as rules built in code may.
-	processRules := rejectRuleSetRules("blocked")
-	processRules[0].Type = ""
-	processRules[0].DefaultOptions.ProcessName = []string{"sing-box-test"}
-	require.ErrorIs(t, router.UpdateRules(processRules, []option.RuleSet{inlineIPRuleSet("blocked", harmless), local}), adapter.ErrRestartRequired)
-	require.Same(t, blocking, ruleSet("blocked"))
-	requireTCPFails(t, updateClientPortA)
-
 	// Dropping a rule-set retires it; the instance closes it on shutdown.
 	require.NoError(t, router.UpdateRules(rejectRuleSetRules("blocked"), []option.RuleSet{inlineIPRuleSet("blocked", harmless)}))
 	requireTCPWorks(t, updateClientPortA)
 	_, loaded := router.RuleSet("local")
 	require.False(t, loaded)
+}
+
+// TestRouterUpdateRulesProcessRestartRequired checks that rules that are the
+// first to need process information are rejected: nothing was set up at start
+// to serve them. Only inline rule-sets are used, since a file or remote
+// rule-set makes the router set up the process searcher at start.
+func TestRouterUpdateRulesProcessRestartRequired(t *testing.T) {
+	const harmless = "10.255.255.255/32"
+	instance := startInstance(t, option.Options{
+		Outbounds: []option.Outbound{{Type: C.TypeDirect}},
+		Route: &option.RouteOptions{
+			Rules:   rejectRuleSetRules("blocked"),
+			RuleSet: []option.RuleSet{inlineIPRuleSet("blocked", harmless)},
+		},
+	})
+	router := instance.Router()
+	blocking := routerRuleSet(t, router, "blocked")
+	// The rule leaves its type empty, as rules built in code may.
+	processRules := rejectRuleSetRules("blocked")
+	processRules[0].Type = ""
+	processRules[0].DefaultOptions.ProcessName = []string{"sing-box-test"}
+	require.ErrorIs(t, router.UpdateRules(processRules, []option.RuleSet{inlineIPRuleSet("blocked", harmless)}), adapter.ErrRestartRequired)
+	require.Same(t, blocking, routerRuleSet(t, router, "blocked"))
 }
 
 // TestRouterUpdateRulesNotifiesHooks checks that UpdateRules publishes the
