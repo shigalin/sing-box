@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -537,6 +538,59 @@ func TestRouterUpdateRulesProcessRestartRequired(t *testing.T) {
 	processRules[0].DefaultOptions.ProcessName = []string{"sing-box-test"}
 	require.ErrorIs(t, router.UpdateRules(processRules, []option.RuleSet{inlineIPRuleSet("blocked", harmless)}), adapter.ErrRestartRequired)
 	require.Same(t, blocking, routerRuleSet(t, router, "blocked"))
+}
+
+// TestRouterUpdateRulesRuleSetReload checks, under the race detector, that
+// UpdateRules can replace the rule-sets while a file rule-set reloads: the
+// reload notifies the router, which then goes through its rule-sets.
+func TestRouterUpdateRulesRuleSetReload(t *testing.T) {
+	const harmless = "10.255.255.255/32"
+	const other = "10.255.255.254/32"
+	cidrs := []string{other, harmless}
+	localPath := filepath.Join(t.TempDir(), "local.json")
+	writeLocal := func(cidr string) {
+		require.NoError(t, os.WriteFile(localPath, []byte(`{"version":1,"rules":[{"ip_cidr":["`+cidr+`"]}]}`), 0o644))
+	}
+	writeLocal(harmless)
+	local := localRuleSet("local", localPath)
+	rules := rejectRuleSetRules("blocked", "local")
+	instance := startInstance(t, option.Options{
+		Outbounds: []option.Outbound{{Type: C.TypeDirect}},
+		Route: &option.RouteOptions{
+			Rules:   rules,
+			RuleSet: []option.RuleSet{inlineIPRuleSet("blocked", harmless), local},
+		},
+	})
+	router := instance.Router()
+	var reloads atomic.Int32
+	routerRuleSet(t, router, "local").RegisterCallback(func(adapter.RuleSet) {
+		reloads.Add(1)
+	})
+	stop := make(chan struct{})
+	updateDone := make(chan error, 1)
+	go func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				updateDone <- nil
+				return
+			default:
+			}
+			err := router.UpdateRules(rules, []option.RuleSet{inlineIPRuleSet("blocked", cidrs[i%2]), local})
+			if err != nil {
+				updateDone <- err
+				return
+			}
+		}
+	}()
+	for i := range 3 {
+		writeLocal(cidrs[i%2])
+		require.Eventually(t, func() bool {
+			return reloads.Load() > int32(i)
+		}, 10*time.Second, 10*time.Millisecond, "the rule-set file must be reloaded")
+	}
+	close(stop)
+	require.NoError(t, <-updateDone)
 }
 
 // TestRouterUpdateRulesNotifiesHooks checks that UpdateRules publishes the
