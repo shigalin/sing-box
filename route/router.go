@@ -450,9 +450,21 @@ func (r *Router) updateRuleSetNeedFindProcess() {
 	r.ruleSetAccess.RLock()
 	ruleSets := r.ruleSets
 	r.ruleSetAccess.RUnlock()
-	r.ruleSetNeedFindProcess.Store(slices.ContainsFunc(ruleSets, func(ruleSet adapter.RuleSet) bool {
+	needFindProcess := slices.ContainsFunc(ruleSets, func(ruleSet adapter.RuleSet) bool {
 		return ruleSet.Metadata().ContainsProcessRule
-	}))
+	})
+	if !needFindProcess {
+		// DNS rules keep matching against the rule-sets they resolved at
+		// start, also after UpdateRules replaced them. dnsRuleSets does not
+		// change once the callbacks are registered.
+		for _, ruleSet := range r.dnsRuleSets {
+			if ruleSet.Metadata().ContainsProcessRule {
+				needFindProcess = true
+				break
+			}
+		}
+	}
+	r.ruleSetNeedFindProcess.Store(needFindProcess)
 }
 
 // UpdateRules replaces the route rules and rule-sets of the router.
