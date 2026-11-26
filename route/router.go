@@ -73,6 +73,10 @@ type Router struct {
 	ruleSetOptions               map[string]option.RuleSet
 	ruleSetTags                  map[string]bool
 	dnsRuleSetTags               map[string]bool
+	// updatedRulesNeedFindProcess is set when rules installed by UpdateRules
+	// after start hold a process rule: needFindProcess only covers the rules
+	// present at start.
+	updatedRulesNeedFindProcess atomic.Bool
 	// dnsRuleSets holds, per tag, the rule-set the DNS rules resolved at
 	// start. DNS rules keep matching against that object, so it must stay
 	// alive with its content until the router is closed, even after
@@ -437,7 +441,7 @@ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
 }
 
 func (r *Router) NeedFindProcess() bool {
-	return r.needFindProcess || r.ruleSetNeedFindProcess.Load()
+	return r.needFindProcess || r.ruleSetNeedFindProcess.Load() || r.updatedRulesNeedFindProcess.Load()
 }
 
 func (r *Router) updateRuleSetNeedFindProcess() {
@@ -565,6 +569,7 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 		r.needFindNeighbor = r.needFindNeighbor || requirements.neighbor
 		r.hasUpdatableRuleSet = r.hasUpdatableRuleSet || hasUpdatableRuleSet
 	} else {
+		r.updatedRulesNeedFindProcess.Store(hasRule(rules, isProcessRule))
 		for _, ruleSet := range createdRuleSets {
 			ruleSet.RegisterCallback(func(adapter.RuleSet) {
 				r.updateRuleSetNeedFindProcess()
