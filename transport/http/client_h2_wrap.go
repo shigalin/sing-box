@@ -27,7 +27,9 @@ type http2ClientConn struct {
 }
 
 func newHTTP2ClientConn(transport *http2.Transport, conn net.Conn) (*http2ClientConn, error) {
-	clientConn, err := transportHTTP2NewClientConn(http2TransportInit(transport), conn, nil)
+	httpTransport := http2TransportInit(transport)
+	transportInitHTTP2(httpTransport)
+	clientConn, err := transportHTTP2NewClientConn(httpTransport, conn, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -53,6 +55,9 @@ func (c *http2ClientConn) roundTrip(request *http.Request) (*http.Response, erro
 
 //go:linkname http2TransportInit golang.org/x/net/http2.(*Transport).init
 func http2TransportInit(transport *http2.Transport) *http.Transport
+
+//go:linkname transportInitHTTP2 net/http/internal/http2_test.transportFromH1Transport
+func transportInitHTTP2(transport *http.Transport) any
 
 //go:linkname transportHTTP2NewClientConn net/http.(*Transport).http2NewClientConn
 func transportHTTP2NewClientConn(transport *http.Transport, conn net.Conn, internalStateHook func()) (http2GenericClientConn, error)
