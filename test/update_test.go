@@ -540,6 +540,43 @@ func TestRouterUpdateRulesProcessRestartRequired(t *testing.T) {
 	require.Same(t, blocking, routerRuleSet(t, router, "blocked"))
 }
 
+// TestRouterUpdateRulesProcessWithUpdatableRuleSet checks that a process rule
+// added by UpdateRules matches when the process searcher was set up at start
+// only because of a file rule-set: an accepted rule must not be one that
+// never matches.
+func TestRouterUpdateRulesProcessWithUpdatableRuleSet(t *testing.T) {
+	const harmless = "10.255.255.255/32"
+	localPath := filepath.Join(t.TempDir(), "local.json")
+	require.NoError(t, os.WriteFile(localPath, []byte(`{"version":1,"rules":[{"ip_cidr":["`+harmless+`"]}]}`), 0o644))
+	ruleSets := []option.RuleSet{localRuleSet("local", localPath)}
+	rules := rejectRuleSetRules("local")
+	instance := startInstance(t, option.Options{
+		Inbounds:  []option.Inbound{mixedInbound(updateClientPortA)},
+		Outbounds: []option.Outbound{{Type: C.TypeDirect}},
+		Route: &option.RouteOptions{
+			Rules:   rules,
+			RuleSet: ruleSets,
+		},
+	})
+	router := instance.Router()
+	require.False(t, router.NeedFindProcess())
+	requireTCPWorks(t, updateClientPortA)
+
+	// The connections come from this test binary.
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	processRule := rejectRuleSetRules()[0]
+	processRule.DefaultOptions.ProcessName = []string{filepath.Base(executable)}
+	require.NoError(t, router.UpdateRules(append([]option.Rule{processRule}, rules...), ruleSets))
+	require.True(t, router.NeedFindProcess())
+	requireTCPFails(t, updateClientPortA)
+
+	// Without the rule, processes are not looked up anymore.
+	require.NoError(t, router.UpdateRules(rules, ruleSets))
+	require.False(t, router.NeedFindProcess())
+	requireTCPWorks(t, updateClientPortA)
+}
+
 // TestRouterUpdateRulesRuleSetReload checks, under the race detector, that
 // UpdateRules can replace the rule-sets while a file rule-set reloads: the
 // reload notifies the router, which then goes through its rule-sets.
