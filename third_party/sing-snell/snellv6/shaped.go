@@ -34,6 +34,10 @@ func newShapedWriter(upstream io.Writer, profile *Profile, salt []byte, aead cip
 }
 
 func (w *shapedWriter) makeSliceRecord(payload []byte) *buf.Buffer {
+	return w.makeSliceRecordWithHeadroom(payload, 0, 0)
+}
+
+func (w *shapedWriter) makeSliceRecordWithHeadroom(payload []byte, upstreamFrontHeadroom int, upstreamRearHeadroom int) *buf.Buffer {
 	prefixLen := w.profile.recordPrefixLen(w.seq)
 	saltBlockLen := 0
 	saltPrefixLen := 0
@@ -46,7 +50,10 @@ func (w *shapedWriter) makeSliceRecord(payload []byte) *buf.Buffer {
 	if len(payload) > 0 {
 		payloadCipherLen = len(payload) + snell.AEADTagLen
 	}
-	out := buf.NewSize(saltBlockLen + prefixLen + snell.HeaderCipherLen + paddingLen + payloadCipherLen)
+	out := buf.NewSize(upstreamFrontHeadroom + saltBlockLen + prefixLen + snell.HeaderCipherLen + paddingLen + payloadCipherLen + upstreamRearHeadroom)
+	if upstreamFrontHeadroom > 0 {
+		out.Resize(upstreamFrontHeadroom, 0)
+	}
 
 	if saltBlockLen > 0 {
 		block := out.Extend(saltBlockLen)
@@ -78,6 +85,10 @@ func (w *shapedWriter) makeSliceRecord(payload []byte) *buf.Buffer {
 }
 
 func (w *shapedWriter) makeBufferRecord(buffer *buf.Buffer) *buf.Buffer {
+	return w.makeBufferRecordWithHeadroom(buffer, 0, 0)
+}
+
+func (w *shapedWriter) makeBufferRecordWithHeadroom(buffer *buf.Buffer, upstreamFrontHeadroom int, upstreamRearHeadroom int) *buf.Buffer {
 	dataLen := buffer.Len()
 	prefixLen := w.profile.recordPrefixLen(w.seq)
 	saltBlockLen := 0
@@ -88,8 +99,12 @@ func (w *shapedWriter) makeBufferRecord(buffer *buf.Buffer) *buf.Buffer {
 	}
 	paddingLen := w.profile.paddingLen(w.seq, dataLen, prefixLen, saltPrefixLen, saltBlockLen)
 	frontLen := saltBlockLen + prefixLen + snell.HeaderCipherLen + paddingLen
-	if buffer.Start() < frontLen || dataLen > 0 && buffer.FreeLen() < snell.AEADTagLen {
-		return w.makeSliceRecord(buffer.Bytes())
+	tailLen := upstreamRearHeadroom
+	if dataLen > 0 {
+		tailLen += snell.AEADTagLen
+	}
+	if buffer.Start() < upstreamFrontHeadroom+frontLen || buffer.FreeLen() < tailLen {
+		return w.makeSliceRecordWithHeadroom(buffer.Bytes(), upstreamFrontHeadroom, upstreamRearHeadroom)
 	}
 	front := buffer.ExtendHeader(frontLen)
 	if saltBlockLen > 0 {
@@ -271,6 +286,8 @@ func (w *vectorisedShapedWriter) WriteVectorised(buffers []*buf.Buffer) error {
 		buf.ReleaseMulti(records)
 	}()
 	recordWriter := w.writer
+	upstreamFrontHeadroom := max(N.CalculateFrontHeadroom(recordWriter.upstream), N.CalculateFrontHeadroom(w.upstream))
+	upstreamRearHeadroom := max(N.CalculateRearHeadroom(recordWriter.upstream), N.CalculateRearHeadroom(w.upstream))
 	recordWriter.access.Lock()
 	defer recordWriter.access.Unlock()
 	for _, buffer := range buffers {
@@ -281,21 +298,21 @@ func (w *vectorisedShapedWriter) WriteVectorised(buffers []*buf.Buffer) error {
 		}
 		payloadLimit := recordWriter.payloadLimitFor(time.Now())
 		if dataLen <= payloadLimit {
-			record := recordWriter.makeBufferRecord(buffer)
+			record := recordWriter.makeBufferRecordWithHeadroom(buffer, upstreamFrontHeadroom, upstreamRearHeadroom)
 			if record != buffer {
 				buffer.Release()
 			}
 			records = append(records, record)
 			continue
 		}
-		frontHeadroom := recordWriter.frontHeadroomLocked() + N.CalculateFrontHeadroom(recordWriter.upstream)
-		rearHeadroom := N.CalculateRearHeadroom(recordWriter)
+		frontHeadroom := recordWriter.frontHeadroomLocked() + upstreamFrontHeadroom
+		rearHeadroom := snell.AEADTagLen + upstreamRearHeadroom
 		for data := buffer.Bytes(); ; {
 			recordLen := min(len(data), payloadLimit)
 			chunk := buf.NewSize(frontHeadroom + recordLen + rearHeadroom)
 			chunk.Resize(frontHeadroom, 0)
 			common.Must1(chunk.Write(data[:recordLen]))
-			record := recordWriter.makeBufferRecord(chunk)
+			record := recordWriter.makeBufferRecordWithHeadroom(chunk, upstreamFrontHeadroom, upstreamRearHeadroom)
 			if record != chunk {
 				chunk.Release()
 			}
@@ -333,6 +350,8 @@ func (w *packetVectorisedShapedWriter) WriteVectorised(buffers []*buf.Buffer) er
 		buf.ReleaseMulti(records)
 	}()
 	recordWriter := w.writer
+	upstreamFrontHeadroom := max(N.CalculateFrontHeadroom(recordWriter.upstream), N.CalculateFrontHeadroom(w.upstream))
+	upstreamRearHeadroom := max(N.CalculateRearHeadroom(recordWriter.upstream), N.CalculateRearHeadroom(w.upstream))
 	recordWriter.access.Lock()
 	defer recordWriter.access.Unlock()
 	var messageTooLongErr error
@@ -347,7 +366,7 @@ func (w *packetVectorisedShapedWriter) WriteVectorised(buffers []*buf.Buffer) er
 			continue
 		}
 		recordWriter.payloadLimitFor(time.Now())
-		record := recordWriter.makeBufferRecord(buffer)
+		record := recordWriter.makeBufferRecordWithHeadroom(buffer, upstreamFrontHeadroom, upstreamRearHeadroom)
 		if record != buffer {
 			buffer.Release()
 		}
