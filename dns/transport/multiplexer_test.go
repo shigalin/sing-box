@@ -977,42 +977,52 @@ func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 
 func TestMultiplexerResetDuringConcurrentDialKeepsPostResetKeepalive(t *testing.T) {
 	t.Parallel()
-	var (
-		multiplexer            *queryMultiplexer
-		postResetKeepaliveSeen atomic.Int32
+	const (
+		oldQuestion   = "old.example.com."
+		afterQuestion = "after.example.com."
 	)
-	servePipe := func(server net.Conn, isOldPool bool) {
-		defer server.Close()
-		for {
-			request, readErr := ReadMessage(server)
-			if readErr != nil {
-				return
-			}
-			response := new(mDNS.Msg)
-			response.SetReply(request)
-			if isOldPool {
-				response.Rcode = mDNS.RcodeFormatError
-			} else if hasEDNS0TCPKeepalive(request) {
-				postResetKeepaliveSeen.Add(1)
-				response.SetEdns0(mDNS.DefaultMsgSize, false)
-				responseOpt := response.IsEdns0()
-				responseOpt.Option = append(responseOpt.Option, &mDNS.EDNS0_TCP_KEEPALIVE{
-					Code:    mDNS.EDNS0TCPKEEPALIVE,
-					Timeout: 20,
-				})
-			}
-			if WriteMessage(server, request.Id, response) != nil {
-				return
-			}
-		}
-	}
-
-	var dialCount atomic.Int32
-	multiplexer = newQueryMultiplexer(queryMultiplexerOptions{
+	dialStarted := make(chan struct{})
+	finishDial := make(chan struct{})
+	dialReady := make(chan struct{})
+	obsoleteConnClosed := make(chan struct{})
+	var finishOnce sync.Once
+	releaseDial := func() { finishOnce.Do(func() { close(finishDial) }) }
+	defer releaseDial()
+	var blockNextDial, oldRejected, afterKeepalive atomic.Bool
+	multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
 		dial: func(ctx context.Context) (net.Conn, error) {
-			isOldPool := dialCount.Add(1) == 1
+			obsolete := blockNextDial.CompareAndSwap(true, false)
+			if obsolete {
+				close(dialStarted)
+				<-finishDial
+			}
 			client, server := net.Pipe()
-			go servePipe(server, isOldPool)
+			go func() {
+				defer server.Close()
+				for {
+					request, err := ReadMessage(server)
+					if err != nil {
+						return
+					}
+					response := new(mDNS.Msg).SetReply(request)
+					if hasEDNS0TCPKeepalive(request) {
+						switch request.Question[0].Name {
+						case oldQuestion:
+							oldRejected.Store(true)
+							response.Rcode = mDNS.RcodeFormatError
+						case afterQuestion:
+							afterKeepalive.Store(true)
+						}
+					}
+					if WriteMessage(server, request.Id, response) != nil {
+						return
+					}
+				}
+			}()
+			if obsolete {
+				close(dialReady)
+				return &closeHookConn{Conn: client, onClose: func() { close(obsoleteConnClosed) }}, nil
+			}
 			return client, nil
 		},
 		retryReadError: true,
@@ -1020,101 +1030,52 @@ func TestMultiplexerResetDuringConcurrentDialKeepsPostResetKeepalive(t *testing.
 	})
 	defer multiplexer.Close()
 
-	// Pause Reset() right before ConnPool.Reset() acquires connection.access.
-	multiplexer.connection.access.Lock()
-	oldPoolState := multiplexer.connection.state
-	resetDone := make(chan struct{})
-	go func() {
-		defer close(resetDone)
-		multiplexer.Reset()
-	}()
-	time.Sleep(10 * time.Millisecond)
-
-	// Dial and attach a connection to the pre-reset pool state while Reset() is
-	// paused before switching ConnPool.state.
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), time.Second)
-	mConn, err := multiplexer.dialConn(dialCtx)
-	dialCancel()
-	if err != nil {
-		multiplexer.connection.access.Unlock()
-		t.Fatal(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	old := new(mDNS.Msg).SetQuestion(oldQuestion, mDNS.TypeA)
+	response, err := multiplexer.Exchange(ctx, old)
+	if err != nil || response == nil || response.Rcode != mDNS.RcodeSuccess || !oldRejected.Load() {
+		t.Fatalf("expected old pool to recover from rejected keepalive, got %v, %v", response, err)
 	}
-	sharedCtx, sharedCancel := context.WithCancelCause(oldPoolState.ctx)
-	oldPoolState.shared = mConn
-	oldPoolState.hasShared = true
-	oldPoolState.sharedClaimed = true
-	oldPoolState.sharedCtx = sharedCtx
-	oldPoolState.all[mConn] = &connPoolEntry{users: 1, cancel: sharedCancel}
+	multiplexer.CloseIdleConnections()
 
-	go multiplexer.recvLoop(mConn)
-
-	msgOld := new(mDNS.Msg)
-	msgOld.SetQuestion("old.example.com.", mDNS.TypeA)
-	oldCtx, oldCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer oldCancel()
-	oldDone := make(chan error, 1)
-	queryId, _, err := multiplexer.register(oldCtx, sharedCtx, mConn, msgOld, func(resp *mDNS.Msg, cbErr error) {
-		if cbErr == nil && resp.Rcode != mDNS.RcodeSuccess {
-			cbErr = errors.New(mDNS.RcodeToString[resp.Rcode])
-		}
-		oldDone <- cbErr
-	}, true, false, true)
-	if err != nil {
-		multiplexer.connection.access.Unlock()
-		t.Fatal(err)
-	}
-	if err = multiplexer.writePooled(mConn, msgOld, queryId, true); err != nil {
-		multiplexer.connection.access.Unlock()
-		t.Fatal(err)
-	}
-
-	// Wait until recvLoop has read FORMERR and taken the query, so complete()
-	// is waiting on connection.Release() when Reset() switches the pool.
-	deadline := time.Now().Add(time.Second)
-	for {
-		multiplexer.queryAccess.Lock()
-		_, stillPending := multiplexer.queries[queryId]
-		multiplexer.queryAccess.Unlock()
-		if !stillPending {
-			break
-		}
-		if time.Now().After(deadline) {
-			multiplexer.connection.access.Unlock()
-			t.Fatal("timed out waiting for FORMERR to enter complete()")
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	multiplexer.connection.access.Unlock()
-
+	blockNextDial.Store(true)
+	pending := new(mDNS.Msg).SetQuestion("pending.example.com.", mDNS.TypeA)
+	pendingDone := make(chan struct{})
+	multiplexer.ExchangeAsync(ctx, pending, func(*mDNS.Msg, error) { close(pendingDone) })
 	select {
-	case <-resetDone:
-	case <-time.After(time.Second):
-		t.Fatal("Reset did not finish")
+	case <-dialStarted:
+	case <-ctx.Done():
+		t.Fatal("old pool dial did not start")
+	}
+
+	// Let the old dial produce its connection while Reset is still creating the new pool.
+	newStateContext := multiplexer.connection.options.NewStateContext
+	multiplexer.connection.options.NewStateContext = func() context.Context {
+		next := newStateContext()
+		releaseDial()
+		<-dialReady
+		return next
+	}
+	multiplexer.Reset()
+	select {
+	case <-obsoleteConnClosed:
+	case <-ctx.Done():
+		t.Fatal("reset did not discard the obsolete connection")
 	}
 	select {
-	case oldErr := <-oldDone:
-		if oldErr != nil {
-			t.Fatalf("old query retry failed: %v", oldErr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("old query did not finish")
+	case <-pendingDone:
+	case <-ctx.Done():
+		t.Fatal("query on the obsolete dial did not finish")
 	}
 
-	postResetKeepaliveSeen.Store(0)
-	msgAfter := new(mDNS.Msg)
-	msgAfter.SetQuestion("after.example.com.", mDNS.TypeA)
-	ctxAfter, cancelAfter := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelAfter()
-	respAfter, err := multiplexer.Exchange(ctxAfter, msgAfter)
-	if err != nil {
-		t.Fatalf("post-reset query failed: %v", err)
+	after := new(mDNS.Msg).SetQuestion(afterQuestion, mDNS.TypeA)
+	response, err = multiplexer.Exchange(ctx, after)
+	if err != nil || response == nil || response.Rcode != mDNS.RcodeSuccess {
+		t.Fatalf("post-reset query failed: %v, %v", response, err)
 	}
-	if respAfter.Rcode != mDNS.RcodeSuccess {
-		t.Fatalf("expected post-reset NOERROR, got %s", mDNS.RcodeToString[respAfter.Rcode])
-	}
-	if got := postResetKeepaliveSeen.Load(); got == 0 {
-		t.Fatalf("expected post-reset query to negotiate EDNS0 TCP keepalive, saw %d", got)
+	if !afterKeepalive.Load() {
+		t.Fatal("expected post-reset query to negotiate EDNS0 TCP keepalive")
 	}
 }
 
