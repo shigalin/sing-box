@@ -8,6 +8,7 @@ import (
 
 	snell "github.com/sagernet/sing-snell"
 	"github.com/sagernet/sing/common/buf"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func TestShapedWriterWritePacketBufferFallsBackForInsufficientHeadroom(t *testing.T) {
@@ -234,6 +235,141 @@ func TestShapedWriterBufferSpaceFallbacks(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// shapedHeadroomUpstream simulates a vectorised upstream such as ShadowTLS v3
+// that extends each written buffer in place within its advertised headroom.
+type shapedHeadroomUpstream struct {
+	bytes.Buffer
+	frontHeadroom int
+	rearHeadroom  int
+	records       []*buf.Buffer
+}
+
+func (w *shapedHeadroomUpstream) FrontHeadroom() int { return w.frontHeadroom }
+func (w *shapedHeadroomUpstream) RearHeadroom() int  { return w.rearHeadroom }
+
+func (w *shapedHeadroomUpstream) Write(p []byte) (int, error) {
+	return w.Buffer.Write(p)
+}
+
+func (w *shapedHeadroomUpstream) WriteVectorised(buffers []*buf.Buffer) error {
+	defer buf.ReleaseMulti(buffers)
+	w.records = append(w.records, buffers...)
+	for _, buffer := range buffers {
+		if w.frontHeadroom > 0 {
+			header := buffer.ExtendHeader(w.frontHeadroom)
+			clear(header)
+		}
+		if w.rearHeadroom > 0 {
+			trailer := buffer.Extend(w.rearHeadroom)
+			clear(trailer)
+		}
+		record := buffer.Bytes()
+		_, _ = w.Buffer.Write(record[w.frontHeadroom : len(record)-w.rearHeadroom])
+	}
+	return nil
+}
+
+var (
+	_ N.FrontHeadroom = (*shapedHeadroomUpstream)(nil)
+	_ N.RearHeadroom  = (*shapedHeadroomUpstream)(nil)
+)
+
+func TestShapedWriterVectorisedPreservesUpstreamHeadroom(t *testing.T) {
+	const (
+		upstreamFront = 9
+		upstreamRear  = 4
+	)
+	for _, method := range []string{"vector", "packet-vector"} {
+		for _, space := range []string{"zero-headroom", "missing-upstream-front", "missing-upstream-rear", "sufficient"} {
+			t.Run(method+"/"+space, func(t *testing.T) {
+				psk := []byte("snell-v6-upstream-headroom-regression")
+				profile := NewProfile(psk)
+				salt := bytes.Repeat([]byte{0x42}, saltLen)
+				aead, err := snell.NewAEAD(snell.DeriveKey(psk, salt))
+				if err != nil {
+					t.Fatal(err)
+				}
+				upstream := &shapedHeadroomUpstream{
+					frontHeadroom: upstreamFront,
+					rearHeadroom:  upstreamRear,
+				}
+				writer := newShapedWriter(upstream, profile, salt, aead, make([]byte, snell.NonceLen))
+				writer.saltSent = true
+
+				payload := bytes.Repeat([]byte{0x24}, 64)
+				seq, snellFront := findShapedRecordRequiringHeadroom(t, profile, len(payload), 1024)
+				writer.seq = seq
+
+				inputFront := snellFront + upstreamFront
+				inputRear := snell.AEADTagLen + upstreamRear
+				switch space {
+				case "zero-headroom":
+					inputFront = 0
+				case "missing-upstream-front":
+					inputFront = snellFront
+				case "missing-upstream-rear":
+					inputRear = snell.AEADTagLen
+				}
+
+				input := buf.NewSize(inputFront + len(payload) + inputRear)
+				input.Resize(inputFront, 0)
+				_, _ = input.Write(payload)
+				if input.Start() != inputFront || input.FreeLen() < inputRear {
+					t.Fatal("input does not have the requested buffer space")
+				}
+				// Trim excess pool capacity so missing-upstream-rear actually lacks
+				// upstream rear headroom while still fitting the Snell AEAD tag.
+				if space == "missing-upstream-rear" {
+					input.Reserve(input.FreeLen() - inputRear)
+				}
+				defer input.Release()
+
+				switch method {
+				case "vector":
+					err = writer.CreateVectorisedWriterFor(upstream).WriteVectorised([]*buf.Buffer{input})
+				case "packet-vector":
+					err = writer.CreatePacketVectorisedWriterFor(upstream).WriteVectorised([]*buf.Buffer{input})
+				}
+				if err != nil {
+					t.Fatalf("WriteVectorised error = %v", err)
+				}
+				if input.RawCap() != 0 {
+					t.Error("input was not released")
+				}
+				if len(upstream.records) != 1 {
+					t.Fatalf("got %d records, want 1", len(upstream.records))
+				}
+				wantInPlace := space == "sufficient"
+				if (upstream.records[0] == input) != wantInPlace {
+					t.Errorf("in-place = %v, want %v", upstream.records[0] == input, wantInPlace)
+				}
+				if upstream.records[0].RawCap() != 0 {
+					t.Error("output record was not released")
+				}
+
+				readerCipher, err := snell.NewAEAD(snell.DeriveKey(psk, salt))
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader := newShapedReader(&upstream.Buffer, psk, profile)
+				reader.cipher = readerCipher
+				reader.seq = seq
+				record, err := reader.ReadRecord()
+				if err != nil {
+					t.Fatalf("ReadRecord: %v", err)
+				}
+				defer record.Release()
+				if !bytes.Equal(record.Bytes(), payload) {
+					t.Fatalf("payload mismatch: got %d bytes, want %d", record.Len(), len(payload))
+				}
+				if upstream.Len() != 0 {
+					t.Fatalf("%d unexpected bytes after record", upstream.Len())
+				}
+			})
 		}
 	}
 }
