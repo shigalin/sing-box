@@ -167,6 +167,24 @@ func (p *ConnPool[T]) Invalidate(conn T, cause error) {
 	p.options.Close(conn, cause)
 }
 
+func (p *ConnPool[T]) Retire(conn T) {
+	p.access.Lock()
+	if p.closed {
+		p.access.Unlock()
+		return
+	}
+	state := p.state
+	if p.options.Mode != ConnPoolSingle {
+		p.access.Unlock()
+		return
+	}
+	shouldClose := p.retireShared(state, conn)
+	p.access.Unlock()
+	if shouldClose {
+		p.options.Close(conn, net.ErrClosed)
+	}
+}
+
 func (p *ConnPool[T]) acquireSlot(ctx context.Context, state *connPoolState[T]) error {
 	if p.sem == nil {
 		return nil
