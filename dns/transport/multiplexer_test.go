@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -656,4 +658,812 @@ func TestMultiplexerEDNS0TCPKeepalive(t *testing.T) {
 	if got := accepted.Load(); got != 4 {
 		t.Fatalf("expected subsequent zero timeout response to disable further reuse, accepted %d", got)
 	}
+}
+
+type blockedWriteConn struct {
+	net.Conn
+
+	blockOnWrite int32
+	writeCount   atomic.Int32
+	writesAfter  atomic.Int32
+	writeEntered chan struct{}
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+
+	access       sync.Mutex
+	deadline     time.Time
+	deadlineWake chan struct{}
+}
+
+func newBlockedWriteConn(conn net.Conn, blockOnWrite int32) *blockedWriteConn {
+	return &blockedWriteConn{
+		Conn:         conn,
+		blockOnWrite: blockOnWrite,
+		writeEntered: make(chan struct{}, 1),
+		closedCh:     make(chan struct{}),
+		deadlineWake: make(chan struct{}, 1),
+	}
+}
+
+func (c *blockedWriteConn) SetWriteDeadline(t time.Time) error {
+	c.access.Lock()
+	c.deadline = t
+	c.access.Unlock()
+	select {
+	case c.deadlineWake <- struct{}{}:
+	default:
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *blockedWriteConn) Write(p []byte) (int, error) {
+	n := c.writeCount.Add(1)
+	if n > c.blockOnWrite {
+		c.writesAfter.Add(1)
+	}
+	if n != c.blockOnWrite {
+		return c.Conn.Write(p)
+	}
+	select {
+	case c.writeEntered <- struct{}{}:
+	default:
+	}
+	for {
+		c.access.Lock()
+		deadline := c.deadline
+		c.access.Unlock()
+		if !deadline.IsZero() {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer := time.NewTimer(remaining)
+			select {
+			case <-timer.C:
+				return 0, os.ErrDeadlineExceeded
+			case <-c.deadlineWake:
+				timer.Stop()
+			case <-c.closedCh:
+				timer.Stop()
+				return 0, net.ErrClosed
+			}
+			continue
+		}
+		select {
+		case <-c.deadlineWake:
+		case <-c.closedCh:
+			return 0, net.ErrClosed
+		}
+	}
+}
+
+func (c *blockedWriteConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+	})
+	return c.Conn.Close()
+}
+
+func TestMultiplexerCancelBlockedWriteKeepsInFlightQuery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("udp_no_retry", func(t *testing.T) {
+		t.Parallel()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+
+		releaseReplyA := make(chan struct{})
+		gotQueryA := make(chan struct{})
+		var accepted atomic.Int32
+		go func() {
+			for {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				connNum := accepted.Add(1)
+				go func() {
+					defer conn.Close()
+					for {
+						request, readErr := ReadMessage(conn)
+						if readErr != nil {
+							return
+						}
+						if connNum == 1 && request.Question[0].Name == "a.example.com." {
+							close(gotQueryA)
+							<-releaseReplyA
+						}
+						response := new(mDNS.Msg)
+						response.SetReply(request)
+						if WriteMessage(conn, request.Id, response) != nil {
+							return
+						}
+					}
+				}()
+			}
+		}()
+
+		var (
+			dialCount atomic.Int32
+			firstConn *blockedWriteConn
+			connMu    sync.Mutex
+		)
+		multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+			dial: func(ctx context.Context) (net.Conn, error) {
+				raw, dialErr := net.Dial("tcp", listener.Addr().String())
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				if dialCount.Add(1) == 1 {
+					wrapped := newBlockedWriteConn(raw, 2)
+					connMu.Lock()
+					firstConn = wrapped
+					connMu.Unlock()
+					return wrapped, nil
+				}
+				return raw, nil
+			},
+			write: func(conn net.Conn, message *mDNS.Msg, queryId uint16) error {
+				return WriteMessage(conn, queryId, message)
+			},
+			readNext: func(conn net.Conn) (*mDNS.Msg, error) {
+				return ReadMessage(conn)
+			},
+		})
+		defer multiplexer.Close()
+
+		msgA := new(mDNS.Msg)
+		msgA.SetQuestion("a.example.com.", mDNS.TypeA)
+		ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelA()
+		errA := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxA, msgA)
+			errA <- exErr
+		}()
+
+		select {
+		case <-gotQueryA:
+		case <-time.After(time.Second):
+			t.Fatal("query A did not reach server")
+		}
+
+		connMu.Lock()
+		wrapped := firstConn
+		connMu.Unlock()
+
+		msgB := new(mDNS.Msg)
+		msgB.SetQuestion("b.example.com.", mDNS.TypeA)
+		ctxB, cancelB := context.WithCancel(context.Background())
+		errB := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxB, msgB)
+			errB <- exErr
+		}()
+
+		select {
+		case <-wrapped.writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("query B did not enter blocked Write")
+		}
+
+		cancelB()
+		select {
+		case bErr := <-errB:
+			if !errors.Is(bErr, context.Canceled) {
+				t.Fatalf("expected query B to fail with context.Canceled, got %v", bErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query B did not finish after cancel")
+		}
+
+		close(releaseReplyA)
+		select {
+		case aErr := <-errA:
+			if aErr != nil {
+				t.Fatalf("expected query A to succeed after canceling query B, got %v", aErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query A did not finish")
+		}
+
+		select {
+		case <-wrapped.closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected retired first connection to be closed after query A finished")
+		}
+
+		msgC := new(mDNS.Msg)
+		msgC.SetQuestion("c.example.com.", mDNS.TypeA)
+		ctxC, cancelC := context.WithTimeout(context.Background(), time.Second)
+		defer cancelC()
+		if _, err = multiplexer.Exchange(ctxC, msgC); err != nil {
+			t.Fatalf("expected subsequent query C to succeed on fresh connection, got %v", err)
+		}
+		if got := dialCount.Load(); got != 2 {
+			t.Fatalf("expected fresh connection for query C, dialed %d times", got)
+		}
+	})
+
+	t.Run("tcp_queued_writer_skips_aborted_conn", func(t *testing.T) {
+		t.Parallel()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+
+		releaseReplyA := make(chan struct{})
+		gotQueryA := make(chan struct{})
+		var accepted atomic.Int32
+		go func() {
+			for {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				connNum := accepted.Add(1)
+				go func() {
+					defer conn.Close()
+					for {
+						request, readErr := ReadMessage(conn)
+						if readErr != nil {
+							return
+						}
+						if connNum == 1 && request.Question[0].Name == "a.example.com." {
+							close(gotQueryA)
+							<-releaseReplyA
+						}
+						response := new(mDNS.Msg)
+						response.SetReply(request)
+						if WriteMessage(conn, request.Id, response) != nil {
+							return
+						}
+					}
+				}()
+			}
+		}()
+
+		var (
+			dialCount atomic.Int32
+			firstConn *blockedWriteConn
+			connMu    sync.Mutex
+		)
+		multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+			dial: func(ctx context.Context) (net.Conn, error) {
+				raw, dialErr := net.Dial("tcp", listener.Addr().String())
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				if dialCount.Add(1) == 1 {
+					wrapped := newBlockedWriteConn(raw, 2)
+					connMu.Lock()
+					firstConn = wrapped
+					connMu.Unlock()
+					return wrapped, nil
+				}
+				return raw, nil
+			},
+			retryReadError: true,
+			tcpKeepalive:   true,
+		})
+		defer multiplexer.Close()
+
+		msgA := new(mDNS.Msg)
+		msgA.SetQuestion("a.example.com.", mDNS.TypeA)
+		ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelA()
+		errA := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxA, msgA)
+			errA <- exErr
+		}()
+
+		select {
+		case <-gotQueryA:
+		case <-time.After(time.Second):
+			t.Fatal("query A did not reach server")
+		}
+
+		connMu.Lock()
+		wrapped := firstConn
+		connMu.Unlock()
+
+		msgB := new(mDNS.Msg)
+		msgB.SetQuestion("b.example.com.", mDNS.TypeA)
+		ctxB, cancelB := context.WithCancel(context.Background())
+		errB := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxB, msgB)
+			errB <- exErr
+		}()
+
+		select {
+		case <-wrapped.writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("query B did not enter blocked Write")
+		}
+
+		// Queue query C on the same connection while B holds writeAccess.
+		msgC := new(mDNS.Msg)
+		msgC.SetQuestion("c.example.com.", mDNS.TypeA)
+		ctxC, cancelC := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelC()
+		errC := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxC, msgC)
+			errC <- exErr
+		}()
+		deadline := time.Now().Add(time.Second)
+		for {
+			multiplexer.queryAccess.Lock()
+			count := len(multiplexer.queries)
+			multiplexer.queryAccess.Unlock()
+			if count >= 3 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected 3 registered queries, got %d", count)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		cancelB()
+		select {
+		case bErr := <-errB:
+			if !errors.Is(bErr, context.Canceled) {
+				t.Fatalf("expected query B to fail with context.Canceled, got %v", bErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query B did not finish after cancel")
+		}
+
+		select {
+		case cErr := <-errC:
+			if cErr != nil {
+				t.Fatalf("expected queued query C to succeed on fresh connection, got %v", cErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("queued query C did not finish")
+		}
+		if got := wrapped.writesAfter.Load(); got != 0 {
+			t.Fatalf("expected queued query C not to write to aborted connection, got %d writes", got)
+		}
+
+		close(releaseReplyA)
+		select {
+		case aErr := <-errA:
+			if aErr != nil {
+				t.Fatalf("expected query A to succeed, got %v", aErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query A did not finish")
+		}
+
+		select {
+		case <-wrapped.closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected retired first connection to be closed after query A finished")
+		}
+	})
+
+	t.Run("tcp_server_closes_after_aborted_write", func(t *testing.T) {
+		t.Parallel()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+
+		dropFirstConn := make(chan struct{})
+		gotQueryA := make(chan struct{})
+		var accepted atomic.Int32
+		go func() {
+			for {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				connNum := accepted.Add(1)
+				go func() {
+					defer conn.Close()
+					for {
+						request, readErr := ReadMessage(conn)
+						if readErr != nil {
+							return
+						}
+						if connNum == 1 {
+							close(gotQueryA)
+							<-dropFirstConn
+							return
+						}
+						response := new(mDNS.Msg)
+						response.SetReply(request)
+						if WriteMessage(conn, request.Id, response) != nil {
+							return
+						}
+					}
+				}()
+			}
+		}()
+
+		var (
+			dialCount atomic.Int32
+			firstConn *blockedWriteConn
+			connMu    sync.Mutex
+		)
+		multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+			dial: func(ctx context.Context) (net.Conn, error) {
+				raw, dialErr := net.Dial("tcp", listener.Addr().String())
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				if dialCount.Add(1) == 1 {
+					wrapped := newBlockedWriteConn(raw, 2)
+					connMu.Lock()
+					firstConn = wrapped
+					connMu.Unlock()
+					return wrapped, nil
+				}
+				return raw, nil
+			},
+			retryReadError: true,
+			tcpKeepalive:   true,
+		})
+		defer multiplexer.Close()
+
+		msgA := new(mDNS.Msg)
+		msgA.SetQuestion("a.example.com.", mDNS.TypeA)
+		ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelA()
+		errA := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxA, msgA)
+			errA <- exErr
+		}()
+
+		select {
+		case <-gotQueryA:
+		case <-time.After(time.Second):
+			t.Fatal("query A did not reach server")
+		}
+
+		connMu.Lock()
+		wrapped := firstConn
+		connMu.Unlock()
+
+		msgB := new(mDNS.Msg)
+		msgB.SetQuestion("b.example.com.", mDNS.TypeA)
+		ctxB, cancelB := context.WithCancel(context.Background())
+		errB := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxB, msgB)
+			errB <- exErr
+		}()
+
+		select {
+		case <-wrapped.writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("query B did not enter blocked Write")
+		}
+
+		cancelB()
+		select {
+		case bErr := <-errB:
+			if !errors.Is(bErr, context.Canceled) {
+				t.Fatalf("expected query B to fail with context.Canceled, got %v", bErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query B did not finish after cancel")
+		}
+
+		close(dropFirstConn)
+		select {
+		case aErr := <-errA:
+			if aErr != nil {
+				t.Fatalf("expected query A to retry and succeed when server dropped tainted conn, got %v", aErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query A did not finish")
+		}
+	})
+
+	t.Run("deadline_exceeded_blocked_write_keeps_inflight_query", func(t *testing.T) {
+		t.Parallel()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+
+		releaseReplyA := make(chan struct{})
+		gotQueryA := make(chan struct{})
+		go func() {
+			for {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func() {
+					defer conn.Close()
+					for {
+						request, readErr := ReadMessage(conn)
+						if readErr != nil {
+							return
+						}
+						if request.Question[0].Name == "a.example.com." {
+							close(gotQueryA)
+							<-releaseReplyA
+						}
+						response := new(mDNS.Msg)
+						response.SetReply(request)
+						if WriteMessage(conn, request.Id, response) != nil {
+							return
+						}
+					}
+				}()
+			}
+		}()
+
+		var (
+			dialCount atomic.Int32
+			firstConn *blockedWriteConn
+			connMu    sync.Mutex
+		)
+		multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+			dial: func(ctx context.Context) (net.Conn, error) {
+				raw, dialErr := net.Dial("tcp", listener.Addr().String())
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				if dialCount.Add(1) == 1 {
+					wrapped := newBlockedWriteConn(raw, 2)
+					connMu.Lock()
+					firstConn = wrapped
+					connMu.Unlock()
+					return wrapped, nil
+				}
+				return raw, nil
+			},
+			write: func(conn net.Conn, message *mDNS.Msg, queryId uint16) error {
+				return WriteMessage(conn, queryId, message)
+			},
+			readNext: func(conn net.Conn) (*mDNS.Msg, error) {
+				return ReadMessage(conn)
+			},
+		})
+		defer multiplexer.Close()
+
+		msgA := new(mDNS.Msg)
+		msgA.SetQuestion("a.example.com.", mDNS.TypeA)
+		ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelA()
+		errA := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxA, msgA)
+			errA <- exErr
+		}()
+
+		select {
+		case <-gotQueryA:
+		case <-time.After(time.Second):
+			t.Fatal("query A did not reach server")
+		}
+
+		connMu.Lock()
+		wrapped := firstConn
+		connMu.Unlock()
+
+		msgB := new(mDNS.Msg)
+		msgB.SetQuestion("b.example.com.", mDNS.TypeA)
+		ctxB, cancelB := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelB()
+		errB := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxB, msgB)
+			errB <- exErr
+		}()
+
+		select {
+		case <-wrapped.writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("query B did not enter blocked Write")
+		}
+
+		select {
+		case bErr := <-errB:
+			if !errors.Is(bErr, context.DeadlineExceeded) {
+				t.Fatalf("expected query B to fail with context.DeadlineExceeded, got %v", bErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query B did not time out")
+		}
+
+		close(releaseReplyA)
+		select {
+		case aErr := <-errA:
+			if aErr != nil {
+				t.Fatalf("expected query A to succeed after query B write timeout, got %v", aErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query A did not finish")
+		}
+
+		select {
+		case <-wrapped.closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected retired first connection to be closed after query A finished")
+		}
+	})
+
+	t.Run("tcp_server_closes_before_canceled_write_returns", func(t *testing.T) {
+		t.Parallel()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+
+		dropFirstConn := make(chan struct{})
+		gotQueryA := make(chan struct{})
+		var accepted atomic.Int32
+		go func() {
+			for {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				connNum := accepted.Add(1)
+				go func() {
+					defer conn.Close()
+					for {
+						request, readErr := ReadMessage(conn)
+						if readErr != nil {
+							return
+						}
+						if connNum == 1 {
+							close(gotQueryA)
+							<-dropFirstConn
+							return
+						}
+						response := new(mDNS.Msg)
+						response.SetReply(request)
+						if WriteMessage(conn, request.Id, response) != nil {
+							return
+						}
+					}
+				}()
+			}
+		}()
+
+		writeEntered := make(chan struct{}, 1)
+		pastDeadlineSet := make(chan struct{}, 1)
+		releaseWriteReturn := make(chan struct{})
+		var dialCount atomic.Int32
+		multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+			dial: func(ctx context.Context) (net.Conn, error) {
+				raw, dialErr := net.Dial("tcp", listener.Addr().String())
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				if dialCount.Add(1) == 1 {
+					return &delayedCancelWriteConn{
+						Conn:               raw,
+						blockOnWrite:       2,
+						writeEntered:       writeEntered,
+						pastDeadlineSet:    pastDeadlineSet,
+						releaseWriteReturn: releaseWriteReturn,
+					}, nil
+				}
+				return raw, nil
+			},
+			retryReadError: true,
+			tcpKeepalive:   true,
+		})
+		defer multiplexer.Close()
+		defer func() {
+			select {
+			case <-releaseWriteReturn:
+			default:
+				close(releaseWriteReturn)
+			}
+		}()
+
+		msgA := new(mDNS.Msg)
+		msgA.SetQuestion("a.example.com.", mDNS.TypeA)
+		ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelA()
+		errA := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxA, msgA)
+			errA <- exErr
+		}()
+
+		select {
+		case <-gotQueryA:
+		case <-time.After(time.Second):
+			t.Fatal("query A did not reach server")
+		}
+
+		msgB := new(mDNS.Msg)
+		msgB.SetQuestion("b.example.com.", mDNS.TypeA)
+		ctxB, cancelB := context.WithCancel(context.Background())
+		errB := make(chan error, 1)
+		go func() {
+			_, exErr := multiplexer.Exchange(ctxB, msgB)
+			errB <- exErr
+		}()
+
+		select {
+		case <-writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("query B did not enter blocked Write")
+		}
+
+		cancelB()
+		select {
+		case <-pastDeadlineSet:
+		case <-time.After(time.Second):
+			t.Fatal("expected cancel to set past write deadline")
+		}
+
+		// Server closes the connection while query B's Write has not returned yet.
+		close(dropFirstConn)
+		select {
+		case aErr := <-errA:
+			if aErr != nil {
+				t.Fatalf("expected query A to retry and succeed when server closed before canceled write returned, got %v", aErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query A did not finish")
+		}
+		if got := dialCount.Load(); got != 2 {
+			t.Fatalf("expected query A to redial, got %d dials", got)
+		}
+
+		close(releaseWriteReturn)
+		select {
+		case bErr := <-errB:
+			if !errors.Is(bErr, context.Canceled) {
+				t.Fatalf("expected query B to fail with context.Canceled, got %v", bErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("query B did not finish")
+		}
+	})
+}
+
+type delayedCancelWriteConn struct {
+	net.Conn
+
+	blockOnWrite       int32
+	writeCount         atomic.Int32
+	writeEntered       chan struct{}
+	pastDeadlineSet    chan struct{}
+	releaseWriteReturn chan struct{}
+}
+
+func (c *delayedCancelWriteConn) SetWriteDeadline(t time.Time) error {
+	if !t.IsZero() && !t.After(time.Now()) {
+		select {
+		case c.pastDeadlineSet <- struct{}{}:
+		default:
+		}
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *delayedCancelWriteConn) Write(p []byte) (int, error) {
+	if c.writeCount.Add(1) != c.blockOnWrite {
+		return c.Conn.Write(p)
+	}
+	select {
+	case c.writeEntered <- struct{}{}:
+	default:
+	}
+	<-c.releaseWriteReturn
+	return 0, os.ErrDeadlineExceeded
 }
