@@ -35,8 +35,8 @@ jobs:
           - windows-latest
           - macos-latest
         go:
-          - ~1.25
           - ~1.26
+          - ~1.27
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -67,7 +67,7 @@ jobs:
       - name: Race-test authentication and QUIC integration
         if: matrix.os == 'ubuntu-latest'
         working-directory: test
-        run: go test -mod=readonly -race -count=1 -tags with_quic -timeout 5m -run '^(TestQUICConcurrentUserUpdate|TestVLESSUpdateUsers|TestVMessUpdateUsers|TestSnellLargeUDP|TestSnellNATLargeUDP|TestSnellV[56]UDPResponseBoundary|TestSnellV5UDPConnectResponseBoundary|TestSnellUpdateUsers|TestSnellUpdateUsersReuse|TestSnellV6UpdateUsers|TestSnellV6UpdateUsersReuse|TestShadowTLSUpdateUsers|TestShadowTLSUpdateUsersReuse|TestShadowTLSSnellV6UpdateUsers|TestShadowTLSSnellV6UpdateUsersReuse|TestHysteriaSelf|TestHysteria2Self|TestTUICSelf)$' .
+        run: go test -mod=readonly -race -count=1 -tags with_quic -timeout 5m -run '^(TestHTTPForwardUpdateUsers|TestRouterUpdateRules.*|TestQUICConcurrentUserUpdate|TestVLESSUpdateUsers|TestVMessUpdateUsers|TestSnellLargeUDP|TestSnellNATLargeUDP|TestSnellV[56]UDPResponseBoundary|TestSnellV5UDPConnectResponseBoundary|TestSnellUpdateUsers|TestSnellUpdateUsersReuse|TestSnellV6UpdateUsers|TestSnellV6UpdateUsersReuse|TestShadowTLSUpdateUsers|TestShadowTLSUpdateUsersReuse|TestShadowTLSSnellV6UpdateUsers|TestShadowTLSSnellV6UpdateUsersReuse|TestHysteriaSelf|TestHysteria2Self|TestTUICSelf)$' .
       - name: Race-test Snell UDP with low memory
         if: matrix.os == 'ubuntu-latest'
         working-directory: test

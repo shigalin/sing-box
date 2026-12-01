@@ -2,6 +2,45 @@
 icon: material/arrange-bring-forward
 ---
 
+## 1.15.0
+
+### 迁移 TUN stack
+
+自 1.15.0 起，sing-tun 使用自有 TCP/IP stack，极限性能、能效以及内存占用均大幅领先于所有旧实现。
+移除 `stack` 参数以使用。
+
+`stack` 参数自 sing-box 1.15.0 起废弃，并将在 sing-box 1.17.0 中被移除。
+
+`with_gvisor` [构建标记](/zh/installation/build-from-source/#构建标记)已不再默认启用；
+未包含该构建标记时配置 `gvisor` 或 `mixed` 将触发废弃警告并自动回退至 sing-tun 自有的 TCP/IP stack。
+
+=== ":material-card-remove: 已废弃"
+
+    ```json
+    {
+      "inbounds": [
+        {
+          "type": "tun",
+          "address": ["172.18.0.1/30"],
+          "stack": "system"
+        }
+      ]
+    }
+    ```
+
+=== ":material-card-multiple: 已迁移"
+
+    ```json
+    {
+      "inbounds": [
+        {
+          "type": "tun",
+          "address": ["172.18.0.1/30"]
+        }
+      ]
+    }
+    ```
+
 ## 1.14.0
 
 ### 迁移 macOS standalone 客户端数据

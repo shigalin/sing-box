@@ -179,16 +179,16 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 	if !loaded {
 		return os.ErrInvalid
 	}
-	user, loaded := h.users.Name(userID)
+	userName, loaded := h.users.Name(userID)
 	if !loaded {
 		return E.New("user removed")
 	}
-	if user == "" {
-		user = F.ToString(userID)
+	if userName == "" {
+		userName = F.ToString(userID)
 	} else {
-		metadata.User = user
+		metadata.User = userName
 	}
-	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
+	h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	//nolint:staticcheck
@@ -205,18 +205,18 @@ func (h *MultiInbound) newPacketConnection(ctx context.Context, conn N.PacketCon
 	if !loaded {
 		return os.ErrInvalid
 	}
-	user, loaded := h.users.Name(userID)
+	userName, loaded := h.users.Name(userID)
 	if !loaded {
 		return E.New("user removed")
 	}
-	if user == "" {
-		user = F.ToString(userID)
+	if userName == "" {
+		userName = F.ToString(userID)
 	} else {
-		metadata.User = user
+		metadata.User = userName
 	}
 	ctx = log.ContextWithNewID(ctx)
-	h.logger.InfoContext(ctx, "[", user, "] inbound packet connection from ", metadata.Source)
-	h.logger.InfoContext(ctx, "[", user, "] inbound packet connection to ", metadata.Destination)
+	h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection from ", metadata.Source)
+	h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	//nolint:staticcheck
