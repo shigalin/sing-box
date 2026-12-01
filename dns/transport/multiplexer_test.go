@@ -842,6 +842,7 @@ func (c *closeHookConn) Close() error {
 
 func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 	t.Parallel()
+	const oldQuestion = "a.example.com."
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -850,8 +851,13 @@ func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 
 	gotFirstQuery := make(chan struct{})
 	releaseFormErr := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseResponse := func() { releaseOnce.Do(func() { close(releaseFormErr) }) }
+	defer releaseResponse()
 	var (
 		accepted               atomic.Int32
+		oldQueryWrites         atomic.Int32
+		oldQueryKeepalive      atomic.Int32
 		postResetKeepaliveSeen atomic.Int32
 	)
 	go func() {
@@ -870,16 +876,14 @@ func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 					}
 					response := new(mDNS.Msg)
 					response.SetReply(request)
-					if connNum == 1 {
-						close(gotFirstQuery)
-						<-releaseFormErr
-						response.Rcode = mDNS.RcodeFormatError
-						if WriteMessage(conn, request.Id, response) != nil {
-							return
+					keepalive := hasEDNS0TCPKeepalive(request)
+					if request.Question[0].Name == oldQuestion {
+						oldQueryWrites.Add(1)
+						if keepalive {
+							oldQueryKeepalive.Add(1)
+							response.Rcode = mDNS.RcodeFormatError
 						}
-						continue
-					}
-					if hasEDNS0TCPKeepalive(request) {
+					} else if keepalive {
 						postResetKeepaliveSeen.Add(1)
 						response.SetEdns0(mDNS.DefaultMsgSize, false)
 						responseOpt := response.IsEdns0()
@@ -888,7 +892,11 @@ func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 							Timeout: 20,
 						})
 					}
-					if WriteMessage(conn, request.Id, response) != nil {
+					if connNum == 1 {
+						close(gotFirstQuery)
+						<-releaseFormErr
+					}
+					if WriteMessage(conn, request.Id, response) != nil || connNum == 1 {
 						return
 					}
 				}
@@ -924,7 +932,7 @@ func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 	defer multiplexer.Close()
 
 	msgA := new(mDNS.Msg)
-	msgA.SetQuestion("a.example.com.", mDNS.TypeA)
+	msgA.SetQuestion(oldQuestion, mDNS.TypeA)
 	ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelA()
 	errA := make(chan error, 1)
@@ -949,7 +957,7 @@ func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 	multiplexer.connection.access.Unlock()
 	multiplexer.connection.Retire(firstConn)
 
-	close(releaseFormErr)
+	releaseResponse()
 	select {
 	case aErr := <-errA:
 		if aErr != nil {
@@ -957,6 +965,9 @@ func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("query A did not finish")
+	}
+	if writes, keepalive := oldQueryWrites.Load(), oldQueryKeepalive.Load(); writes != 2 || keepalive != 1 {
+		t.Errorf("expected query A to be sent twice, once with keepalive, got %d writes with %d keepalive options", writes, keepalive)
 	}
 
 	msgB := new(mDNS.Msg)
@@ -970,8 +981,8 @@ func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
 	if respB.Rcode != mDNS.RcodeSuccess {
 		t.Fatalf("expected post-reset query B NOERROR, got %s", mDNS.RcodeToString[respB.Rcode])
 	}
-	if got := postResetKeepaliveSeen.Load(); got < 2 {
-		t.Fatalf("expected post-reset queries to negotiate EDNS0 TCP keepalive, saw %d", got)
+	if got := postResetKeepaliveSeen.Load(); got != 1 {
+		t.Fatalf("expected query B to negotiate EDNS0 TCP keepalive, saw %d", got)
 	}
 }
 
