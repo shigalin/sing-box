@@ -173,3 +173,16 @@ func writeMessage(writer io.Writer, messageId uint16, message *mDNS.Msg, tcpKeep
 	common.Must1(buffer.Write(rawMessage))
 	return common.Error(writer.Write(buffer.Bytes()))
 }
+
+func hasEDNS0TCPKeepalive(message *mDNS.Msg) bool {
+	opt := message.IsEdns0()
+	if opt == nil {
+		return false
+	}
+	for _, option := range opt.Option {
+		if _, isKeepalive := option.(*mDNS.EDNS0_TCP_KEEPALIVE); isKeepalive {
+			return true
+		}
+	}
+	return false
+}
