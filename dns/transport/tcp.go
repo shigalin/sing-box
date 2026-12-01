@@ -213,3 +213,16 @@ func stripEDNS0TCPKeepalive(message *mDNS.Msg) (time.Duration, bool) {
 	opt.Option = kept
 	return timeout, found
 }
+
+func hasEDNS0TCPKeepalive(message *mDNS.Msg) bool {
+	opt := message.IsEdns0()
+	if opt == nil {
+		return false
+	}
+	for _, option := range opt.Option {
+		if _, isKeepalive := option.(*mDNS.EDNS0_TCP_KEEPALIVE); isKeepalive {
+			return true
+		}
+	}
+	return false
+}

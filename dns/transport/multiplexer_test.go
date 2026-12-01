@@ -660,6 +660,464 @@ func TestMultiplexerEDNS0TCPKeepalive(t *testing.T) {
 	}
 }
 
+func TestTCPTransportNonEDNS0UpstreamAfterReuse(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	var (
+		accepted        atomic.Int32
+		maxServedOnConn atomic.Int32
+		optSeenCount    atomic.Int32
+	)
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			accepted.Add(1)
+			go func() {
+				defer conn.Close()
+				var served int32
+				for {
+					request, readErr := ReadMessage(conn)
+					if readErr != nil {
+						return
+					}
+					served++
+					for {
+						current := maxServedOnConn.Load()
+						if served <= current || maxServedOnConn.CompareAndSwap(current, served) {
+							break
+						}
+					}
+					response := new(mDNS.Msg)
+					response.SetReply(request)
+					if request.IsEdns0() != nil {
+						optSeenCount.Add(1)
+						response.Rcode = mDNS.RcodeFormatError
+					}
+					if WriteMessage(conn, request.Id, response) != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+
+	transport := newTestTCPTransport(t, listener)
+
+	exchange := func(withCallerEDNS0 bool) *mDNS.Msg {
+		msg := new(mDNS.Msg)
+		msg.SetQuestion("example.com.", mDNS.TypeA)
+		if withCallerEDNS0 {
+			msg.SetEdns0(mDNS.DefaultMsgSize, false)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		resp, exErr := transport.Exchange(ctx, msg)
+		if exErr != nil {
+			t.Fatal("query failed: ", exErr)
+		}
+		return resp
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for transport.multiplexer.reuseState.Load() != reuseStateSupported {
+		if time.Now().After(deadline) {
+			t.Fatal("reuse was not enabled after successful probe")
+		}
+		resp := exchange(false)
+		if resp.Rcode != mDNS.RcodeSuccess {
+			t.Fatalf("expected NOERROR before reuse, got %s", mDNS.RcodeToString[resp.Rcode])
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	acceptedBefore := accepted.Load()
+	for i := range 5 {
+		resp := exchange(false)
+		if resp.Rcode != mDNS.RcodeSuccess {
+			t.Fatalf("pooled query %d failed with %s", i, mDNS.RcodeToString[resp.Rcode])
+		}
+	}
+	if got := accepted.Load() - acceptedBefore; got != 1 {
+		t.Fatalf("expected pooled queries to reuse one connection, accepted %d new connections", got)
+	}
+	if got := optSeenCount.Load(); got != 1 {
+		t.Fatalf("expected at most one OPT attempt before disabling EDNS0 TCP keepalive, saw %d", got)
+	}
+
+	// Caller-supplied EDNS0 OPT must still be sent untouched (not stripped).
+	resp := exchange(true)
+	if resp.Rcode != mDNS.RcodeFormatError {
+		t.Fatalf("expected caller-supplied OPT to receive FORMERR, got %s", mDNS.RcodeToString[resp.Rcode])
+	}
+}
+
+func TestMultiplexerNonEDNS0NotImpFallback(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	var optSeenCount atomic.Int32
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				for {
+					request, readErr := ReadMessage(conn)
+					if readErr != nil {
+						return
+					}
+					response := new(mDNS.Msg)
+					response.SetReply(request)
+					if request.IsEdns0() != nil {
+						optSeenCount.Add(1)
+						response.Rcode = mDNS.RcodeNotImplemented
+						WriteMessage(conn, request.Id, response)
+						// Also verify recovery when upstream closes after NOTIMP.
+						return
+					}
+					if WriteMessage(conn, request.Id, response) != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+
+	multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			return net.Dial("tcp", listener.Addr().String())
+		},
+		retryReadError: true,
+		tcpKeepalive:   true,
+	})
+	defer multiplexer.Close()
+
+	for i := range 3 {
+		msg := new(mDNS.Msg)
+		msg.SetQuestion("example.com.", mDNS.TypeA)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resp, exErr := multiplexer.Exchange(ctx, msg)
+		cancel()
+		if exErr != nil {
+			t.Fatalf("query %d failed: %v", i, exErr)
+		}
+		if resp.Rcode != mDNS.RcodeSuccess {
+			t.Fatalf("query %d expected NOERROR, got %s", i, mDNS.RcodeToString[resp.Rcode])
+		}
+	}
+	if got := optSeenCount.Load(); got != 1 {
+		t.Fatalf("expected exactly one OPT attempt before fallback, saw %d", got)
+	}
+}
+
+type closeHookConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *closeHookConn) Close() error {
+	c.once.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return c.Conn.Close()
+}
+
+func TestMultiplexerResetNotClobberedByStaleKeepaliveFormErr(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	gotFirstQuery := make(chan struct{})
+	releaseFormErr := make(chan struct{})
+	var (
+		accepted               atomic.Int32
+		postResetKeepaliveSeen atomic.Int32
+	)
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connNum := accepted.Add(1)
+			go func() {
+				defer conn.Close()
+				for {
+					request, readErr := ReadMessage(conn)
+					if readErr != nil {
+						return
+					}
+					response := new(mDNS.Msg)
+					response.SetReply(request)
+					if connNum == 1 {
+						close(gotFirstQuery)
+						<-releaseFormErr
+						response.Rcode = mDNS.RcodeFormatError
+						if WriteMessage(conn, request.Id, response) != nil {
+							return
+						}
+						continue
+					}
+					if hasEDNS0TCPKeepalive(request) {
+						postResetKeepaliveSeen.Add(1)
+						response.SetEdns0(mDNS.DefaultMsgSize, false)
+						responseOpt := response.IsEdns0()
+						responseOpt.Option = append(responseOpt.Option, &mDNS.EDNS0_TCP_KEEPALIVE{
+							Code:    mDNS.EDNS0TCPKEEPALIVE,
+							Timeout: 20,
+						})
+					}
+					if WriteMessage(conn, request.Id, response) != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+
+	var (
+		dialCount   atomic.Int32
+		multiplexer *queryMultiplexer
+	)
+	multiplexer = newQueryMultiplexer(queryMultiplexerOptions{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			raw, dialErr := net.Dial("tcp", listener.Addr().String())
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			if dialCount.Add(1) == 1 {
+				return &closeHookConn{
+					Conn: raw,
+					onClose: func() {
+						// Runs inside complete() -> connection.Release(oldConn, true),
+						// after take(queryId) succeeded and before FORMERR disables keepalive.
+						multiplexer.Reset()
+					},
+				}, nil
+			}
+			return raw, nil
+		},
+		retryReadError: true,
+		tcpKeepalive:   true,
+	})
+	defer multiplexer.Close()
+
+	msgA := new(mDNS.Msg)
+	msgA.SetQuestion("a.example.com.", mDNS.TypeA)
+	ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelA()
+	errA := make(chan error, 1)
+	go func() {
+		resp, exErr := multiplexer.Exchange(ctxA, msgA)
+		if exErr == nil && resp.Rcode != mDNS.RcodeSuccess {
+			exErr = errors.New(mDNS.RcodeToString[resp.Rcode])
+		}
+		errA <- exErr
+	}()
+
+	select {
+	case <-gotFirstQuery:
+	case <-time.After(time.Second):
+		t.Fatal("first query did not reach server")
+	}
+
+	// Retire the first connection while query A is in flight so Release() closes it
+	// synchronously during complete(), firing Reset() right before FORMERR handling.
+	multiplexer.connection.access.Lock()
+	firstConn := multiplexer.connection.state.shared
+	multiplexer.connection.access.Unlock()
+	multiplexer.connection.Retire(firstConn)
+
+	close(releaseFormErr)
+	select {
+	case aErr := <-errA:
+		if aErr != nil {
+			t.Fatalf("query A failed: %v", aErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("query A did not finish")
+	}
+
+	msgB := new(mDNS.Msg)
+	msgB.SetQuestion("b.example.com.", mDNS.TypeA)
+	ctxB, cancelB := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelB()
+	respB, err := multiplexer.Exchange(ctxB, msgB)
+	if err != nil {
+		t.Fatalf("post-reset query B failed: %v", err)
+	}
+	if respB.Rcode != mDNS.RcodeSuccess {
+		t.Fatalf("expected post-reset query B NOERROR, got %s", mDNS.RcodeToString[respB.Rcode])
+	}
+	if got := postResetKeepaliveSeen.Load(); got < 2 {
+		t.Fatalf("expected post-reset queries to negotiate EDNS0 TCP keepalive, saw %d", got)
+	}
+}
+
+func TestMultiplexerResetDuringConcurrentDialKeepsPostResetKeepalive(t *testing.T) {
+	t.Parallel()
+	var (
+		multiplexer            *queryMultiplexer
+		postResetKeepaliveSeen atomic.Int32
+	)
+	servePipe := func(server net.Conn, isOldPool bool) {
+		defer server.Close()
+		for {
+			request, readErr := ReadMessage(server)
+			if readErr != nil {
+				return
+			}
+			response := new(mDNS.Msg)
+			response.SetReply(request)
+			if isOldPool {
+				response.Rcode = mDNS.RcodeFormatError
+			} else if hasEDNS0TCPKeepalive(request) {
+				postResetKeepaliveSeen.Add(1)
+				response.SetEdns0(mDNS.DefaultMsgSize, false)
+				responseOpt := response.IsEdns0()
+				responseOpt.Option = append(responseOpt.Option, &mDNS.EDNS0_TCP_KEEPALIVE{
+					Code:    mDNS.EDNS0TCPKEEPALIVE,
+					Timeout: 20,
+				})
+			}
+			if WriteMessage(server, request.Id, response) != nil {
+				return
+			}
+		}
+	}
+
+	var dialCount atomic.Int32
+	multiplexer = newQueryMultiplexer(queryMultiplexerOptions{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			isOldPool := dialCount.Add(1) == 1
+			client, server := net.Pipe()
+			go servePipe(server, isOldPool)
+			return client, nil
+		},
+		retryReadError: true,
+		tcpKeepalive:   true,
+	})
+	defer multiplexer.Close()
+
+	// Pause Reset() right before ConnPool.Reset() acquires connection.access.
+	multiplexer.connection.access.Lock()
+	oldPoolState := multiplexer.connection.state
+	resetDone := make(chan struct{})
+	go func() {
+		defer close(resetDone)
+		multiplexer.Reset()
+	}()
+	time.Sleep(10 * time.Millisecond)
+
+	// Dial and attach a connection to the pre-reset pool state while Reset() is
+	// paused before switching ConnPool.state.
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), time.Second)
+	mConn, err := multiplexer.dialConn(dialCtx)
+	dialCancel()
+	if err != nil {
+		multiplexer.connection.access.Unlock()
+		t.Fatal(err)
+	}
+	sharedCtx, sharedCancel := context.WithCancelCause(oldPoolState.ctx)
+	oldPoolState.shared = mConn
+	oldPoolState.hasShared = true
+	oldPoolState.sharedClaimed = true
+	oldPoolState.sharedCtx = sharedCtx
+	oldPoolState.all[mConn] = &connPoolEntry{users: 1, cancel: sharedCancel}
+
+	go multiplexer.recvLoop(mConn)
+
+	msgOld := new(mDNS.Msg)
+	msgOld.SetQuestion("old.example.com.", mDNS.TypeA)
+	oldCtx, oldCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer oldCancel()
+	oldDone := make(chan error, 1)
+	queryId, _, err := multiplexer.register(oldCtx, sharedCtx, mConn, msgOld, func(resp *mDNS.Msg, cbErr error) {
+		if cbErr == nil && resp.Rcode != mDNS.RcodeSuccess {
+			cbErr = errors.New(mDNS.RcodeToString[resp.Rcode])
+		}
+		oldDone <- cbErr
+	}, true, false, true)
+	if err != nil {
+		multiplexer.connection.access.Unlock()
+		t.Fatal(err)
+	}
+	if err = multiplexer.writePooled(mConn, msgOld, queryId, true); err != nil {
+		multiplexer.connection.access.Unlock()
+		t.Fatal(err)
+	}
+
+	// Wait until recvLoop has read FORMERR and taken the query, so complete()
+	// is waiting on connection.Release() when Reset() switches the pool.
+	deadline := time.Now().Add(time.Second)
+	for {
+		multiplexer.queryAccess.Lock()
+		_, stillPending := multiplexer.queries[queryId]
+		multiplexer.queryAccess.Unlock()
+		if !stillPending {
+			break
+		}
+		if time.Now().After(deadline) {
+			multiplexer.connection.access.Unlock()
+			t.Fatal("timed out waiting for FORMERR to enter complete()")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	multiplexer.connection.access.Unlock()
+
+	select {
+	case <-resetDone:
+	case <-time.After(time.Second):
+		t.Fatal("Reset did not finish")
+	}
+	select {
+	case oldErr := <-oldDone:
+		if oldErr != nil {
+			t.Fatalf("old query retry failed: %v", oldErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("old query did not finish")
+	}
+
+	postResetKeepaliveSeen.Store(0)
+	msgAfter := new(mDNS.Msg)
+	msgAfter.SetQuestion("after.example.com.", mDNS.TypeA)
+	ctxAfter, cancelAfter := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelAfter()
+	respAfter, err := multiplexer.Exchange(ctxAfter, msgAfter)
+	if err != nil {
+		t.Fatalf("post-reset query failed: %v", err)
+	}
+	if respAfter.Rcode != mDNS.RcodeSuccess {
+		t.Fatalf("expected post-reset NOERROR, got %s", mDNS.RcodeToString[respAfter.Rcode])
+	}
+	if got := postResetKeepaliveSeen.Load(); got == 0 {
+		t.Fatalf("expected post-reset query to negotiate EDNS0 TCP keepalive, saw %d", got)
+	}
+}
+
 type blockedWriteConn struct {
 	net.Conn
 
