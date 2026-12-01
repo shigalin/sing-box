@@ -36,7 +36,11 @@ shaped record whose input buffer lacks the required front headroom or AEAD-tag
 tailroom is written through an allocated record instead of panicking. Callers
 can receive such buffers when a lazy-headroom upstream (for example an early
 data WebSocket detour) collapses the calculated headroom to 1024 bytes, below
-the shaped profile maximum. snellv6/shaped_test.go is the PR's regression test.
+the shaped profile maximum. Vectorised shaped writes also account for and
+preserve the upstream vectorised writer's front and rear headroom (for example
+ShadowTLS v3's 9-byte record header), falling back to an allocated record with
+that headroom reserved whenever in-place sealing would leave the upstream
+without enough space. snellv6/shaped_test.go covers both paths.
 
 The v5/v6 servers pass the first UDP datagram from WaitReadPacket directly to
 the routing layer. They advertise a ReaderMTU so routing can size its sniffing
