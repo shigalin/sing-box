@@ -20,9 +20,10 @@ const (
 type ConnPoolOptions[T comparable] struct {
 	Mode ConnPoolMode
 	// MaxInflight caps concurrent in-progress dials. Only honored in ConnPoolOrdered mode.
-	MaxInflight int
-	IsAlive     func(T) bool
-	Close       func(T, error)
+	MaxInflight     int
+	IsAlive         func(T) bool
+	Close           func(T, error)
+	NewStateContext func() context.Context
 }
 
 type ConnPool[T comparable] struct {
@@ -70,18 +71,22 @@ func NewConnPool[T comparable](options ConnPoolOptions[T]) *ConnPool[T] {
 	if options.Mode == ConnPoolOrdered && options.MaxInflight > 0 {
 		p.sem = semaphore.NewWeighted(int64(options.MaxInflight))
 	}
-	p.state = newConnPoolState[T](options.Mode)
+	p.state = p.newState()
 	return p
 }
 
-func newConnPoolState[T comparable](mode ConnPoolMode) *connPoolState[T] {
-	ctx, cancel := context.WithCancelCause(context.Background())
+func (p *ConnPool[T]) newState() *connPoolState[T] {
+	parent := context.Background()
+	if p.options.NewStateContext != nil {
+		parent = p.options.NewStateContext()
+	}
+	ctx, cancel := context.WithCancelCause(parent)
 	state := &connPoolState[T]{
 		ctx:    ctx,
 		cancel: cancel,
 		all:    make(map[T]*connPoolEntry),
 	}
-	if mode == ConnPoolOrdered {
+	if p.options.Mode == ConnPoolOrdered {
 		state.idleElements = make(map[T]*list.Element[T])
 	}
 	return state
@@ -276,7 +281,7 @@ func (p *ConnPool[T]) Reset() {
 		return
 	}
 	oldState := p.state
-	p.state = newConnPoolState[T](p.options.Mode)
+	p.state = p.newState()
 	p.access.Unlock()
 
 	p.closeState(oldState, net.ErrClosed)
