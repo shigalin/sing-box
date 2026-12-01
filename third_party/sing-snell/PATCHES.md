@@ -1,4 +1,4 @@
-Source: github.com/sagernet/sing-snell v0.0.0-20261125120456-6dfe590430a8.
+Source: github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496.
 
 snellv5/server.go and snellv6/server.go guard the MultiService user map with a lock: UpdateUsers replaces the map under it and authentication reads under it, so users can be updated while connections are served. UpdateUsers also accepts an empty list, which rejects every user, as the other updatable inbounds do. Remove this copy and both root/test replacements when upstream provides equivalent synchronization.
 
@@ -26,7 +26,7 @@ preserves valid datagrams and rejects oversized datagrams before a truncated
 prefix can be forwarded. Record writers preflight their input before changing
 cipher state. The v5/v6 server batch writers filter invalid responses before
 passing the remaining datagrams to the record writers. snellv4/record.go,
-snellv5/record.go and snellv6/record.go match upstream 6dfe590, and
+snellv5/record.go and snellv6/record.go match upstream 408285b, and
 snellv6/shaped.go differs from it only by the FrontHeadroom lock and the
 headroom fallback below: the packet record writers drop only the oversized
 datagrams of a batch, send the rest and report N.ErrPacketTooBig.
@@ -100,3 +100,10 @@ metadata-only lock holder. Once Close starts, new Write, WriteBuffer,
 vectorised writes, CloseWrite and handshake error replies cannot start network
 I/O on the old logical connection. Regressions cover metadata contention,
 blocked data/EOF writes and writes after the transport is reusable.
+
+Upstream 408285b provides sticky logical EOF, but removed transport EOF
+tracking from its v5/v6 reuse paths. This fork keeps transport EOF separate
+from a logical zero chunk. A truncated or failed request still closes the
+transport, and a healthy request can complete its write and drain before the
+next logical request. The existing v5/v6 reuse boundary tests cover both
+outcomes.
