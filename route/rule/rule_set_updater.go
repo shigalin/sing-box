@@ -5,11 +5,11 @@ import (
 	"maps"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/sagernet/fswatch"
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -20,7 +20,6 @@ type RuleSetUpdater struct {
 	logger        logger.Logger
 	ruleSets      []*RemoteRuleSet
 	localRuleSets []*LocalRuleSet
-	watcher       *fswatch.Watcher
 }
 
 func NewRuleSetUpdater(ctx context.Context, logger logger.Logger, ruleSets []adapter.RuleSet) *RuleSetUpdater {
@@ -33,7 +32,7 @@ func NewRuleSetUpdater(ctx context.Context, logger logger.Logger, ruleSets []ada
 		case *RemoteRuleSet:
 			remoteRuleSets = append(remoteRuleSets, typedRuleSet)
 		case *LocalRuleSet:
-			if typedRuleSet.path != "" {
+			if typedRuleSet.path != "" && typedRuleSet.watch == nil {
 				localRuleSets = append(localRuleSets, typedRuleSet)
 			}
 		}
@@ -69,14 +68,11 @@ func (u *RuleSetUpdater) startWatcher() {
 	if len(watchedRuleSets) == 0 {
 		return
 	}
+	group := &localRuleSetWatch{sets: watchedRuleSets}
 	watcher, err := fswatch.NewWatcher(fswatch.Options{
-		Path: slices.Collect(maps.Keys(watchedRuleSets)),
-		Callback: func(path string) {
-			for _, ruleSet := range watchedRuleSets[path] {
-				ruleSet.updateOnce()
-			}
-		},
-		Logger: u.logger,
+		Path:     slices.Collect(maps.Keys(watchedRuleSets)),
+		Callback: group.reload,
+		Logger:   u.logger,
 	})
 	if err != nil {
 		u.logger.Error(E.Cause(err, "create rule-set file watcher"))
@@ -87,12 +83,51 @@ func (u *RuleSetUpdater) startWatcher() {
 		u.logger.Error(E.Cause(err, "watch rule-set files"))
 		return
 	}
-	u.watcher = watcher
+	group.watcher = watcher
+	for _, sets := range watchedRuleSets {
+		for _, ruleSet := range sets {
+			ruleSet.watch = group
+		}
+	}
 }
 
 func (u *RuleSetUpdater) Close() error {
 	u.cancel()
-	return common.Close(common.PtrOrNil(u.watcher))
+	return nil
+}
+
+// Sets started together share a watcher. Its lifetime follows the sets, not
+// the updater: UpdateRules can reuse them with pending events, and DNS can
+// keep using a replaced set until shutdown.
+type localRuleSetWatch struct {
+	access  sync.Mutex
+	sets    map[string][]*LocalRuleSet
+	watcher *fswatch.Watcher
+}
+
+func (w *localRuleSetWatch) reload(path string) {
+	w.access.Lock()
+	sets := slices.Clone(w.sets[path])
+	w.access.Unlock()
+	for _, ruleSet := range sets {
+		ruleSet.updateOnce()
+	}
+}
+
+func (w *localRuleSetWatch) remove(s *LocalRuleSet) error {
+	w.access.Lock()
+	sets := slices.DeleteFunc(w.sets[s.path], func(item *LocalRuleSet) bool { return item == s })
+	if len(sets) == 0 {
+		delete(w.sets, s.path)
+	} else {
+		w.sets[s.path] = sets
+	}
+	empty := len(w.sets) == 0
+	w.access.Unlock()
+	if empty {
+		return w.watcher.Close()
+	}
+	return nil
 }
 
 func (u *RuleSetUpdater) loopUpdate() {

@@ -769,6 +769,35 @@ func TestRouterUpdateRulesDNSHeldProcessRuleSet(t *testing.T) {
 	require.True(t, router.NeedFindProcess(), "the rule-set DNS rules hold still needs process information")
 }
 
+// DNS keeps the original object when UpdateRules replaces its tag. File
+// changes must still reach it, including across subsequent route updates.
+func TestRouterUpdateRulesDNSHeldFileReload(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "original.json")
+	replacement := filepath.Join(dir, "replacement.json")
+	for _, path := range []string{original, replacement} {
+		require.NoError(t, os.WriteFile(path, []byte(`{"version":1,"rules":[{"port":[1]}]}`), 0o600))
+	}
+	instance := startInstance(t, option.Options{
+		DNS:       dnsRuleSetOptions("shared"),
+		Outbounds: []option.Outbound{{Type: C.TypeDirect}},
+		Route:     &option.RouteOptions{RuleSet: []option.RuleSet{localRuleSet("shared", original)}},
+	})
+	router := instance.Router()
+	held := routerRuleSet(t, router, "shared")
+	sets := []option.RuleSet{localRuleSet("shared", replacement)}
+	rules := rejectRuleSetRules("shared")
+	require.NoError(t, router.UpdateRules(rules, sets))
+	current := routerRuleSet(t, router, "shared")
+	require.NotSame(t, held, current)
+	require.NoError(t, router.UpdateRules(rules, sets))
+	require.NoError(t, os.WriteFile(original, []byte(`{"version":1,"rules":[{"process_name":["sing-box-test"]}]}`), 0o600))
+	require.Eventually(t, func() bool {
+		return held.Metadata().ContainsProcessRule && router.NeedFindProcess()
+	}, 3*time.Second, 10*time.Millisecond)
+	require.False(t, current.Metadata().ContainsProcessRule)
+}
+
 // TestRouterUpdateRulesConcurrent checks that updates can race with each
 // other and with rule-set lookups, and that a closed router refuses them.
 func TestRouterUpdateRulesConcurrent(t *testing.T) {

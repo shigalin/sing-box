@@ -30,6 +30,8 @@ type LocalRuleSet struct {
 	content    atomic.Pointer[ruleSetContent]
 	fileFormat string
 	path       string
+	watch      *localRuleSetWatch
+	closed     bool
 	access     sync.Mutex
 	callbacks  list.List[adapter.RuleSetUpdateCallback]
 	refs       atomic.Int32
@@ -133,8 +135,13 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
 	s.access.Lock()
+	// A shared watcher may already have copied this set for a reload.
+	if s.closed {
+		s.access.Unlock()
+		return nil
+	}
+	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
 	for _, callback := range callbacks {
@@ -180,7 +187,17 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 }
 
 func (s *LocalRuleSet) Close() error {
+	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
+		return nil
+	}
+	s.closed = true
 	s.content.Store(&ruleSetContent{})
+	s.access.Unlock()
+	if s.watch != nil {
+		return s.watch.remove(s)
+	}
 	return nil
 }
 
