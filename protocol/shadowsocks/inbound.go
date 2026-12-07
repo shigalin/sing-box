@@ -135,6 +135,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 	metadata.InboundType = h.Type()
 	//nolint:staticcheck
 	metadata.InboundDetour = h.listener.ListenOptions().Detour
+	conn = protectUoTConn(conn, h.service.Name(), metadata.Destination.Fqdn)
 	return h.router.RouteConnection(ctx, conn, metadata)
 }
 
