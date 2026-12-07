@@ -116,6 +116,15 @@ func (c *Conn) writeRecords(b []byte, prefixLen, split int) (int, error) {
 	return len(b), nil
 }
 
+// CloseWrite forwards the half-close even while writes still need fragmentation.
+func (c *Conn) CloseWrite() error {
+	writer, _ := N.UnwrapCountWriter(c.Conn, nil)
+	if closeWriter, ok := N.UnwrapWriter(writer).(N.WriteCloser); ok {
+		return closeWriter.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
 func (c *Conn) ReaderReplaceable() bool {
 	return true
 }
