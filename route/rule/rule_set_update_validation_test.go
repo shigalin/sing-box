@@ -24,11 +24,18 @@ type fakeDNSRuleSetUpdateValidator struct {
 	validate func(tag string, metadata adapter.RuleSetMetadata) error
 }
 
-func (v *fakeDNSRuleSetUpdateValidator) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.RuleSetMetadata) error {
-	if v.validate == nil {
-		return nil
+func (v *fakeDNSRuleSetUpdateValidator) PublishRuleSetUpdate(ruleSet adapter.RuleSet, metadata adapter.RuleSetMetadata, publish func()) error {
+	if v.validate != nil {
+		if err := v.validate(ruleSet.Name(), metadata); err != nil {
+			return err
+		}
 	}
-	return v.validate(tag, metadata)
+	publish()
+	return nil
+}
+
+func (v *fakeDNSRuleSetUpdateValidator) PublishRouteRuleSets(_ map[string]adapter.RuleSet, publish func() error) error {
+	return publish()
 }
 
 func TestRuleSetCleanupPreservesMetadata(t *testing.T) {
@@ -42,7 +49,7 @@ func TestRuleSetCleanupPreservesMetadata(t *testing.T) {
 		Type:           C.RuleTypeDefault,
 		DefaultOptions: option.DefaultHeadlessRule{IPCIDR: []*badoption.Prefixable{&prefix}},
 	}}))
-	require.NoError(t, remote.loadBytes([]byte(`{"version":4,"rules":[{"ip_cidr":["192.0.2.0/24"]}]}`)))
+	require.NoError(t, remote.loadBytes([]byte(`{"version":4,"rules":[{"ip_cidr":["192.0.2.0/24"]}]}`), nil))
 	for _, ruleSet := range []adapter.RuleSet{local, remote} {
 		t.Run(ruleSet.Name(), func(t *testing.T) {
 			require.NotEmpty(t, ruleSet.ExtractIPSet())
@@ -125,13 +132,13 @@ func TestRemoteRuleSetLoadBytesRejectsInvalidUpdateBeforeCommit(t *testing.T) {
 		callbackCount.Add(1)
 	})
 
-	err := ruleSet.loadBytes([]byte(`{"version":4,"rules":[{"domain":["example.com"]}]}`))
+	err := ruleSet.loadBytes([]byte(`{"version":4,"rules":[{"domain":["example.com"]}]}`), nil)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), callbackCount.Load())
 	require.False(t, ruleSet.Metadata().ContainsDNSQueryTypeRule)
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "example.com"}))
 
-	err = ruleSet.loadBytes([]byte(`{"version":4,"rules":[{"query_type":["A"]}]}`))
+	err = ruleSet.loadBytes([]byte(`{"version":4,"rules":[{"query_type":["A"]}]}`), nil)
 	require.ErrorContains(t, err, "dns conflict")
 	require.Equal(t, int32(1), callbackCount.Load())
 	require.False(t, ruleSet.Metadata().ContainsDNSQueryTypeRule)

@@ -165,19 +165,20 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 		}
 	}
 	metadata := buildRuleSetMetadata(headlessRules)
-	err = validateRuleSetMetadataUpdate(s.ctx, s.tag, metadata)
+	var callbacks []adapter.RuleSetUpdateCallback
+	err = publishRuleSetUpdate(s.ctx, s, metadata, func() {
+		s.access.Lock()
+		defer s.access.Unlock()
+		// A watcher callback may still be loading the file during Close.
+		if s.closed {
+			return
+		}
+		s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+		callbacks = s.callbacks.Array()
+	})
 	if err != nil {
 		return err
 	}
-	s.access.Lock()
-	// A watcher callback may still be loading the file during Close.
-	if s.closed {
-		s.access.Unlock()
-		return nil
-	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
-	callbacks := s.callbacks.Array()
-	s.access.Unlock()
 	for _, callback := range callbacks {
 		callback(s)
 	}
