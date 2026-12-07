@@ -148,8 +148,12 @@ type RuleSet interface {
 
 type RuleSetUpdateCallback func(it RuleSet)
 
+// DNSRuleSetUpdateValidator serializes validation and publication of changes
+// that can affect the running DNS rules or the DNS configuration at restart.
+// Publication callbacks run synchronously under the validation lock.
 type DNSRuleSetUpdateValidator interface {
-	ValidateRuleSetMetadataUpdate(tag string, metadata RuleSetMetadata) error
+	PublishRuleSetUpdate(ruleSet RuleSet, metadata RuleSetMetadata, publish func()) error
+	PublishRouteRuleSets(ruleSets map[string]RuleSet, publish func() error) error
 }
 
 // ip_version is not a headless-rule item, so ContainsIPVersionRule is intentionally absent.
