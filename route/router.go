@@ -75,7 +75,8 @@ type Router struct {
 	dnsRuleSetTags               map[string]bool
 	// updatedRulesNeedFindProcess is set when rules installed by UpdateRules
 	// after start hold a process rule: needFindProcess only covers the rules
-	// present at start.
+	// present at start. UpdateRules also sets it while it publishes rules
+	// whose rule-sets hold one, until the rule-set flag is updated.
 	updatedRulesNeedFindProcess atomic.Bool
 	// dnsRuleSets holds, per tag, the rule-set the DNS rules resolved at
 	// start. DNS rules keep matching against that object, so it must stay
@@ -565,6 +566,10 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 				}
 			}
 		}
+		if r.started && requirements.process {
+			// Raise before the rules are published; it is lowered only after.
+			r.updatedRulesNeedFindProcess.Store(true)
+		}
 		r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
 		r.publishRules(newRules)
 		r.ruleOptions.Store(&rules)
@@ -605,7 +610,6 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 		r.needFindNeighbor = r.needFindNeighbor || requirements.neighbor
 		r.hasUpdatableRuleSet = r.hasUpdatableRuleSet || hasUpdatableRuleSet
 	} else {
-		r.updatedRulesNeedFindProcess.Store(hasRule(rules, isProcessRule))
 		for _, ruleSet := range createdRuleSets {
 			ruleSet.RegisterCallback(func(adapter.RuleSet) {
 				r.updateRuleSetNeedFindProcess()
@@ -617,6 +621,7 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 			}
 		}
 		r.updateRuleSetNeedFindProcess()
+		r.updatedRulesNeedFindProcess.Store(hasRule(rules, isProcessRule))
 	}
 	r.notifyRulesUpdated()
 	var retiredRuleSets []adapter.RuleSet
