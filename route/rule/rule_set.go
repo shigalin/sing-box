@@ -114,10 +114,11 @@ func buildRuleSetMetadata(headlessRules []option.HeadlessRule) adapter.RuleSetMe
 	}
 }
 
-func validateRuleSetMetadataUpdate(ctx context.Context, tag string, metadata adapter.RuleSetMetadata) error {
+func publishRuleSetUpdate(ctx context.Context, ruleSet adapter.RuleSet, metadata adapter.RuleSetMetadata, publish func()) error {
 	validator := service.FromContext[adapter.DNSRuleSetUpdateValidator](ctx)
 	if validator == nil {
+		publish()
 		return nil
 	}
-	return validator.ValidateRuleSetMetadataUpdate(tag, metadata)
+	return validator.PublishRuleSetUpdate(ruleSet, metadata, publish)
 }

@@ -51,10 +51,15 @@ type RemoteRuleSet struct {
 	lastUpdated  time.Time
 	lastEtag     string
 	cacheFile    adapter.CacheFile
-	pauseManager pause.Manager
-	access       sync.Mutex
-	callbacks    list.List[adapter.RuleSetUpdateCallback]
-	refs         atomic.Int32
+	// A remote set owns the cache for its tag only while it is the active
+	// route set. DNS can keep refreshing a retired set without saving it.
+	cacheAccess          sync.Mutex
+	cacheWritesSuspended bool
+	stagedCache          *adapter.SavedBinary
+	pauseManager         pause.Manager
+	access               sync.Mutex
+	callbacks            list.List[adapter.RuleSetUpdateCallback]
+	refs                 atomic.Int32
 }
 
 func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag string, options option.RuleSet) (*RemoteRuleSet, error) {
@@ -104,36 +109,44 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 	}
 	startContext.Register(transport)
 	s.httpClient = &http.Client{Transport: transport}
+	// A cached seed can have a zero lastUpdated and still be usable at
+	// startup. The zero timestamp schedules an immediate refresh.
+	loaded := false
 	if s.cacheFile != nil {
 		savedSet := s.cacheFile.LoadRuleSet(s.tag)
 		if savedSet != nil {
 			if len(savedSet.URLHash) > 0 && !bytes.Equal(savedSet.URLHash, s.urlHash[:]) {
 				s.logger.Info("cached rule-set was downloaded from another URL, will refetch")
 			} else {
-				err = s.loadBytes(savedSet.Content)
+				err = s.loadBytes(savedSet.Content, func() {
+					s.lastUpdated = savedSet.LastUpdated
+					s.lastEtag = savedSet.LastEtag
+					s.stageLoadedCache(savedSet.Content)
+				})
 				if err != nil {
 					s.logger.Warn(E.Cause(err, "restore cached rule-set, will refetch"))
 				} else {
-					s.lastUpdated = savedSet.LastUpdated
-					s.lastEtag = savedSet.LastEtag
+					loaded = true
 				}
 			}
 		}
 	}
-	var loadedFromInitialPath bool
-	if s.lastUpdated.IsZero() && s.initialPath != "" {
+	if !loaded && s.initialPath != "" {
 		var content []byte
 		content, err = filemanager.ReadFile(s.ctx, s.initialPath)
 		if err == nil {
-			err = s.loadBytes(content)
+			err = s.loadBytes(content, func() {
+				s.lastEtag = ""
+				s.stageLoadedCache(content)
+			})
 		}
 		if err != nil {
 			s.logger.Warn(E.Cause(err, "load initial rule-set from ", s.initialPath))
 		} else {
-			loadedFromInitialPath = true
+			loaded = true
 		}
 	}
-	if s.lastUpdated.IsZero() && !loadedFromInitialPath {
+	if !loaded {
 		err = s.fetch(ctx, true)
 		if err != nil {
 			return E.Cause(err, "initial rule-set: ", s.tag)
@@ -178,7 +191,7 @@ func (s *RemoteRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSet
 	s.callbacks.Remove(element)
 }
 
-func (s *RemoteRuleSet) loadBytes(content []byte) error {
+func (s *RemoteRuleSet) loadBytes(content []byte, accepted func()) error {
 	var (
 		ruleSet option.PlainRuleSetCompat
 		err     error
@@ -213,11 +226,15 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 		}
 	}
 	metadata := buildRuleSetMetadata(plainRuleSet.Rules)
-	err = validateRuleSetMetadataUpdate(s.ctx, s.tag, metadata)
+	err = publishRuleSetUpdate(s.ctx, s, metadata, func() {
+		s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+		if accepted != nil {
+			accepted()
+		}
+	})
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
 	s.access.Lock()
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
@@ -225,6 +242,12 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 		callback(s)
 	}
 	return nil
+}
+
+// StartRetainedDNSRefresh keeps the DNS rule-set refreshing until it is closed,
+// without letting a slow retired source delay active route rule-set updates.
+func (s *RemoteRuleSet) StartRetainedDNSRefresh() {
+	NewRuleSetUpdater(s.ctx, []adapter.RuleSet{s}).Start()
 }
 
 func (s *RemoteRuleSet) nextUpdate() time.Time {
@@ -265,18 +288,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	case http.StatusOK:
 	case http.StatusNotModified:
 		s.lastUpdated = time.Now()
-		if s.cacheFile != nil {
-			savedRuleSet := s.cacheFile.LoadRuleSet(s.tag)
-			if savedRuleSet != nil {
-				savedRuleSet.LastUpdated = s.lastUpdated
-				savedRuleSet.URLHash = s.urlHash[:]
-				err = s.cacheFile.SaveRuleSet(s.tag, savedRuleSet)
-				if err != nil {
-					s.logger.Error("save rule-set updated time: ", err)
-					return nil
-				}
-			}
-		}
+		s.refreshCacheTimestamp()
 		s.logger.Info("update rule-set ", s.tag, ": not modified")
 		return nil
 	default:
@@ -286,28 +298,80 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	if err != nil {
 		return err
 	}
-	err = s.loadBytes(content)
+	err = s.loadBytes(content, func() {
+		if eTagHeader := response.Header.Get("Etag"); eTagHeader != "" {
+			s.lastEtag = eTagHeader
+		}
+		s.lastUpdated = time.Now()
+		if s.cacheFile == nil {
+			return
+		}
+		s.cacheAccess.Lock()
+		defer s.cacheAccess.Unlock()
+		if s.cacheWritesSuspended {
+			if isStart {
+				s.stagedCache = s.cacheSnapshot(content)
+			}
+		} else {
+			s.saveCache(s.cacheSnapshot(content))
+		}
+	})
 	if err != nil {
 		return err
 	}
-	eTagHeader := response.Header.Get("Etag")
-	if eTagHeader != "" {
-		s.lastEtag = eTagHeader
-	}
-	s.lastUpdated = time.Now()
-	if s.cacheFile != nil {
-		err = s.cacheFile.SaveRuleSet(s.tag, &adapter.SavedBinary{
-			LastUpdated: s.lastUpdated,
-			Content:     content,
-			LastEtag:    s.lastEtag,
-			URLHash:     s.urlHash[:],
-		})
-		if err != nil {
-			s.logger.Error("save rule-set cache: ", err)
-		}
-	}
 	s.logger.Info("updated rule-set ", s.tag)
 	return nil
+}
+
+func (s *RemoteRuleSet) stageLoadedCache(content []byte) {
+	s.cacheAccess.Lock()
+	defer s.cacheAccess.Unlock()
+	if s.cacheFile != nil && s.cacheWritesSuspended {
+		s.stagedCache = s.cacheSnapshot(content)
+	}
+}
+
+func (s *RemoteRuleSet) cacheSnapshot(content []byte) *adapter.SavedBinary {
+	return &adapter.SavedBinary{
+		LastUpdated: s.lastUpdated,
+		Content:     content,
+		LastEtag:    s.lastEtag,
+		URLHash:     s.urlHash[:],
+	}
+}
+
+// SetCacheWritesEnabled controls which instance owns the cache for this tag.
+// Content loaded while preparing a route change is saved only on publication.
+func (s *RemoteRuleSet) SetCacheWritesEnabled(enabled bool) {
+	s.cacheAccess.Lock()
+	defer s.cacheAccess.Unlock()
+	s.cacheWritesSuspended = !enabled
+	if enabled && s.stagedCache != nil {
+		s.saveCache(s.stagedCache)
+		s.stagedCache = nil
+	}
+}
+
+func (s *RemoteRuleSet) refreshCacheTimestamp() {
+	s.cacheAccess.Lock()
+	defer s.cacheAccess.Unlock()
+	if s.cacheFile == nil || s.cacheWritesSuspended {
+		return
+	}
+	saved := s.cacheFile.LoadRuleSet(s.tag)
+	if saved == nil || saved.LastEtag != s.lastEtag ||
+		(len(saved.URLHash) > 0 && !bytes.Equal(saved.URLHash, s.urlHash[:])) {
+		return
+	}
+	saved.LastUpdated = s.lastUpdated
+	saved.URLHash = s.urlHash[:]
+	s.saveCache(saved)
+}
+
+func (s *RemoteRuleSet) saveCache(saved *adapter.SavedBinary) {
+	if err := s.cacheFile.SaveRuleSet(s.tag, saved); err != nil {
+		s.logger.Error("save rule-set cache: ", err)
+	}
 }
 
 func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {

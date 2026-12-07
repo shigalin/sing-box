@@ -52,6 +52,7 @@ type Router struct {
 	platformInterface     adapter.PlatformInterface
 	legacyDNSMode         bool
 	rulesAccess           sync.RWMutex
+	ruleSetUpdateAccess   sync.Mutex
 	started               bool
 	closing               bool
 }
@@ -155,14 +156,17 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		monitor.Finish()
 
 		monitor.Start("initialize DNS rules")
+		r.ruleSetUpdateAccess.Lock()
 		newRules, legacyDNSMode, modeFlags, err := r.buildRules(true)
 		monitor.Finish()
 		if err != nil {
+			r.ruleSetUpdateAccess.Unlock()
 			return err
 		}
 		r.rulesAccess.Lock()
 		if r.closing {
 			r.rulesAccess.Unlock()
+			r.ruleSetUpdateAccess.Unlock()
 			closeRules(newRules)
 			return nil
 		}
@@ -170,6 +174,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		r.legacyDNSMode = legacyDNSMode
 		r.started = true
 		r.rulesAccess.Unlock()
+		r.ruleSetUpdateAccess.Unlock()
 		if legacyDNSMode && common.Any(newRules, func(rule adapter.DNSRule) bool { return rule.WithAddressLimit() }) {
 			deprecated.Report(r.ctx, deprecated.OptionLegacyDNSAddressFilter)
 		}
@@ -234,36 +239,77 @@ func closeRules(rules []adapter.DNSRule) {
 	}
 }
 
-func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.RuleSetMetadata) error {
+func (r *Router) PublishRuleSetUpdate(ruleSet adapter.RuleSet, metadata adapter.RuleSetMetadata, publish func()) error {
 	if len(r.rawRules) == 0 {
+		publish()
 		return nil
 	}
-	router := service.FromContext[adapter.Router](r.ctx)
-	if router == nil {
+	ruleRouter := service.FromContext[adapter.Router](r.ctx)
+	if ruleRouter == nil {
 		return E.New("router service not found")
 	}
-	overrides := map[string]adapter.RuleSetMetadata{
-		tag: metadata,
-	}
+	r.ruleSetUpdateAccess.Lock()
+	defer r.ruleSetUpdateAccess.Unlock()
+
 	r.rulesAccess.RLock()
 	started := r.started
 	legacyDNSMode := r.legacyDNSMode
 	closing := r.closing
 	r.rulesAccess.RUnlock()
 	if closing {
+		publish()
 		return nil
 	}
-	if !started {
-		candidateLegacyDNSMode, _, err := resolveLegacyDNSMode(router, r.rawRules, overrides)
-		if err != nil {
+
+	tag := ruleSet.Name()
+	proposed := map[string]adapter.RuleSetMetadata{tag: metadata}
+	active, isActive := ruleRouter.RuleSet(tag)
+	if !started || isActive && active == ruleSet {
+		if err := r.validateRuleSetsForStartup(ruleRouter, proposed); err != nil {
 			return err
 		}
-		if !candidateLegacyDNSMode {
-			_, err = validateLegacyDNSModeDisabledRules(router, r.rawRules, overrides)
-			return err
-		}
-		return nil
 	}
+	if started {
+		bound, isBound := proposed, true
+		if provider, isProvider := ruleRouter.(interface {
+			DNSRuleSetMetadataForUpdate(adapter.RuleSet) (map[string]adapter.RuleSetMetadata, bool)
+		}); isProvider {
+			bound, isBound = provider.DNSRuleSetMetadataForUpdate(ruleSet)
+			if isBound {
+				bound[tag] = metadata
+			}
+		}
+		if isBound {
+			if err := r.validateRunningRuleSets(ruleRouter, bound, legacyDNSMode); err != nil {
+				return err
+			}
+		}
+	}
+	publish()
+	return nil
+}
+
+func (r *Router) PublishRouteRuleSets(ruleSets map[string]adapter.RuleSet, publish func() error) error {
+	if len(r.rawRules) == 0 {
+		return publish()
+	}
+	r.ruleSetUpdateAccess.Lock()
+	defer r.ruleSetUpdateAccess.Unlock()
+	if err := r.validateRuleSetsForStartup(routeRuleSets(ruleSets), nil); err != nil {
+		return E.Cause(err, "validate DNS rules for restart")
+	}
+	return publish()
+}
+
+func (r *Router) validateRuleSetsForStartup(router dnsRuleSetLookup, overrides map[string]adapter.RuleSetMetadata) error {
+	legacy, _, err := resolveLegacyDNSMode(router, r.rawRules, overrides)
+	if err == nil && !legacy {
+		_, err = validateLegacyDNSModeDisabledRules(router, r.rawRules, overrides)
+	}
+	return err
+}
+
+func (r *Router) validateRunningRuleSets(router dnsRuleSetLookup, overrides map[string]adapter.RuleSetMetadata, legacyDNSMode bool) error {
 	candidateLegacyDNSMode, flags, err := resolveLegacyDNSMode(router, r.rawRules, overrides)
 	if err != nil {
 		return err
@@ -1531,7 +1577,18 @@ func (f *dnsRuleModeFlags) merge(other dnsRuleModeFlags) {
 	f.neededFromStrategy = f.neededFromStrategy || other.neededFromStrategy
 }
 
-func resolveLegacyDNSMode(router adapter.Router, rules []option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (bool, dnsRuleModeFlags, error) {
+type dnsRuleSetLookup interface {
+	RuleSet(tag string) (adapter.RuleSet, bool)
+}
+
+type routeRuleSets map[string]adapter.RuleSet
+
+func (s routeRuleSets) RuleSet(tag string) (adapter.RuleSet, bool) {
+	ruleSet, loaded := s[tag]
+	return ruleSet, loaded
+}
+
+func resolveLegacyDNSMode(router dnsRuleSetLookup, rules []option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (bool, dnsRuleModeFlags, error) {
 	flags, err := dnsRuleModeRequirements(router, rules, metadataOverrides)
 	if err != nil {
 		return false, flags, err
@@ -1545,7 +1602,7 @@ func resolveLegacyDNSMode(router adapter.Router, rules []option.DNSRule, metadat
 	return flags.needed, flags, nil
 }
 
-func dnsRuleModeRequirements(router adapter.Router, rules []option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleModeFlags, error) {
+func dnsRuleModeRequirements(router dnsRuleSetLookup, rules []option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleModeFlags, error) {
 	var flags dnsRuleModeFlags
 	for i, rule := range rules {
 		ruleFlags, err := dnsRuleModeRequirementsInRule(router, rule, metadataOverrides)
@@ -1557,7 +1614,7 @@ func dnsRuleModeRequirements(router adapter.Router, rules []option.DNSRule, meta
 	return flags, nil
 }
 
-func dnsRuleModeRequirementsInRule(router adapter.Router, rule option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleModeFlags, error) {
+func dnsRuleModeRequirementsInRule(router dnsRuleSetLookup, rule option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleModeFlags, error) {
 	switch rule.Type {
 	case "", C.RuleTypeDefault:
 		return dnsRuleModeRequirementsInDefaultRule(router, rule.DefaultOptions, metadataOverrides)
@@ -1582,7 +1639,7 @@ func dnsRuleModeRequirementsInRule(router adapter.Router, rule option.DNSRule, m
 	}
 }
 
-func dnsRuleModeRequirementsInDefaultRule(router adapter.Router, rule option.DefaultDNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleModeFlags, error) {
+func dnsRuleModeRequirementsInDefaultRule(router dnsRuleSetLookup, rule option.DefaultDNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleModeFlags, error) {
 	flags := dnsRuleModeFlags{
 		disabled:           defaultRuleDisablesLegacyDNSMode(rule) || dnsRuleActionDisablesLegacyDNSMode(rule.DNSRuleAction),
 		neededFromStrategy: dnsRuleActionHasStrategy(rule.DNSRuleAction),
@@ -1608,7 +1665,7 @@ func dnsRuleModeRequirementsInDefaultRule(router adapter.Router, rule option.Def
 	return flags, nil
 }
 
-func lookupDNSRuleSetMetadata(router adapter.Router, tag string, metadataOverrides map[string]adapter.RuleSetMetadata) (adapter.RuleSetMetadata, error) {
+func lookupDNSRuleSetMetadata(router dnsRuleSetLookup, tag string, metadataOverrides map[string]adapter.RuleSetMetadata) (adapter.RuleSetMetadata, error) {
 	if metadataOverrides != nil {
 		if metadata, loaded := metadataOverrides[tag]; loaded {
 			return metadata, nil
@@ -1626,7 +1683,7 @@ type dnsRuleResponseUse struct {
 	referencedTags []string
 }
 
-func validateLegacyDNSModeDisabledRules(router adapter.Router, rules []option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) ([]string, error) {
+func validateLegacyDNSModeDisabledRules(router dnsRuleSetLookup, rules []option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) ([]string, error) {
 	var (
 		warnings               []string
 		seenAnonymousEvaluate  bool
@@ -1706,7 +1763,7 @@ func validateRuleActionServers(rules []option.DNSRule, transportManager adapter.
 	return nil
 }
 
-func validateLegacyDNSModeDisabledRuleTree(router adapter.Router, rule option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleResponseUse, error) {
+func validateLegacyDNSModeDisabledRuleTree(router dnsRuleSetLookup, rule option.DNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleResponseUse, error) {
 	switch rule.Type {
 	case "", C.RuleTypeDefault:
 		return validateLegacyDNSModeDisabledDefaultRule(router, rule.DefaultOptions, metadataOverrides)
@@ -1732,7 +1789,7 @@ func validateLegacyDNSModeDisabledRuleTree(router adapter.Router, rule option.DN
 	}
 }
 
-func validateLegacyDNSModeDisabledDefaultRule(router adapter.Router, rule option.DefaultDNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleResponseUse, error) {
+func validateLegacyDNSModeDisabledDefaultRule(router dnsRuleSetLookup, rule option.DefaultDNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleResponseUse, error) {
 	hasResponseRecords := hasResponseMatchFields(rule)
 	if (hasResponseRecords || len(rule.IPCIDR) > 0 || rule.IPIsPrivate || rule.IPAcceptAny) && !rule.MatchResponse.IsEnabled() {
 		return dnsRuleResponseUse{}, E.New("Response Match Fields (ip_cidr, ip_is_private, ip_accept_any, response_rcode, response_answer, response_ns, response_extra) require match_response to be enabled")

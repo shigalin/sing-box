@@ -238,12 +238,14 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				return err
 			}
 		}
+		r.ruleSetAccess.Lock()
 		r.dnsRuleSets = make(map[string]adapter.RuleSet)
 		for tag := range r.dnsRuleSetTags {
 			if ruleSet, loaded := r.ruleSetMap[tag]; loaded {
 				r.dnsRuleSets[tag] = ruleSet
 			}
 		}
+		r.ruleSetAccess.Unlock()
 		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.ruleSets)
 		scope.Add(r.closeRuleSetUpdater)
 		r.network.Initialize(r.ruleSets)
@@ -360,6 +362,21 @@ func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
 	defer r.ruleSetAccess.RUnlock()
 	ruleSet, loaded := r.ruleSetMap[tag]
 	return ruleSet, loaded
+}
+
+// DNSRuleSetMetadataForUpdate snapshots the rule-sets the running DNS rules
+// actually reference. A same-tag route replacement is a different object.
+func (r *Router) DNSRuleSetMetadataForUpdate(ruleSet adapter.RuleSet) (map[string]adapter.RuleSetMetadata, bool) {
+	r.ruleSetAccess.RLock()
+	defer r.ruleSetAccess.RUnlock()
+	if r.dnsRuleSets[ruleSet.Name()] != ruleSet {
+		return nil, false
+	}
+	metadata := make(map[string]adapter.RuleSetMetadata, len(r.dnsRuleSets))
+	for tag, bound := range r.dnsRuleSets {
+		metadata[tag] = bound.Metadata()
+	}
+	return metadata, true
 }
 
 func (r *Router) Rules() []adapter.Rule {
@@ -507,49 +524,81 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 		}
 	}
 	if r.started {
+		for _, ruleSet := range createdRuleSets {
+			if remote, isRemote := ruleSet.(*R.RemoteRuleSet); isRemote {
+				remote.SetCacheWritesEnabled(false)
+			}
+		}
 		err := startRuleSets(r.ctx, createdRuleSets)
 		if err != nil {
 			closeRuleSets(createdRuleSets)
 			return err
 		}
 	}
-	requirements, err := r.checkRuleRequirements(rules, newRuleSets)
-	if err != nil {
-		closeRuleSets(createdRuleSets)
-		return err
-	}
 	oldRules := r.Rules()
 	oldRuleSets := r.ruleSets
 	oldRuleSetMap := r.ruleSetMap
 	oldRuleSetUpdater := r.ruleSetUpdater
-	// Rules resolve their rule-sets when they start, so the new map must be
-	// in place before the new rules start.
-	r.ruleSetAccess.Lock()
-	r.ruleSetMap = newRuleSetMap
-	r.ruleSetAccess.Unlock()
-	if r.started {
-		for i, rule := range newRules {
-			err := rule.Start()
-			if err != nil {
-				for _, startedRule := range newRules[:i+1] {
-					startedRule.Close()
+	var requirements ruleRequirements
+	publish := func() error {
+		var err error
+		requirements, err = r.checkRuleRequirements(rules, newRuleSets)
+		if err != nil {
+			return err
+		}
+		// Rules resolve their rule-sets when they start, so the new map
+		// must be in place before the new rules start.
+		r.ruleSetAccess.Lock()
+		r.ruleSetMap = newRuleSetMap
+		r.ruleSetAccess.Unlock()
+		if r.started {
+			for i, rule := range newRules {
+				err := rule.Start()
+				if err != nil {
+					for _, startedRule := range newRules[:i+1] {
+						startedRule.Close()
+					}
+					r.ruleSetAccess.Lock()
+					r.ruleSetMap = oldRuleSetMap
+					r.ruleSetAccess.Unlock()
+					return E.Cause(err, "initialize rule[", i, "]")
 				}
-				r.ruleSetAccess.Lock()
-				r.ruleSetMap = oldRuleSetMap
-				r.ruleSetAccess.Unlock()
-				closeRuleSets(createdRuleSets)
-				return E.Cause(err, "initialize rule[", i, "]")
 			}
 		}
+		r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
+		r.publishRules(newRules)
+		r.ruleOptions.Store(&rules)
+		r.ruleSetAccess.Lock()
+		r.ruleSets = newRuleSets
+		r.ruleSetAccess.Unlock()
+		r.ruleSetOptions = newRuleSetOptions
+		r.ruleRequirements = requirements
+		if r.started {
+			// Handoff shares the DNS publication lock with remote refreshes.
+			// Persist the exact candidates used to validate the new route map.
+			for _, ruleSet := range oldRuleSets {
+				if remote, isRemote := ruleSet.(*R.RemoteRuleSet); isRemote && !reusedRuleSets[ruleSet] {
+					remote.SetCacheWritesEnabled(false)
+				}
+			}
+			for _, ruleSet := range createdRuleSets {
+				if remote, isRemote := ruleSet.(*R.RemoteRuleSet); isRemote {
+					remote.SetCacheWritesEnabled(true)
+				}
+			}
+		}
+		return nil
 	}
-	r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
-	r.publishRules(newRules)
-	r.ruleOptions.Store(&rules)
-	r.ruleSetAccess.Lock()
-	r.ruleSets = newRuleSets
-	r.ruleSetAccess.Unlock()
-	r.ruleSetOptions = newRuleSetOptions
-	r.ruleRequirements = requirements
+	var err error
+	if validator := service.FromContext[adapter.DNSRuleSetUpdateValidator](r.ctx); validator != nil {
+		err = validator.PublishRouteRuleSets(newRuleSetMap, publish)
+	} else {
+		err = publish()
+	}
+	if err != nil {
+		closeRuleSets(createdRuleSets)
+		return err
+	}
 	if !r.started {
 		// The searcher and the resolver are set up at start if needed.
 		r.needFindProcess = r.needFindProcess || requirements.process
@@ -576,11 +625,13 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 			continue
 		}
 		// DNS rules resolve their rule-sets once at start and keep matching
-		// against that object, so it must stay alive with its content; it is
-		// closed with the router.
+		// against that object, which keeps refreshing until the router closes.
 		if r.started && r.dnsRuleSets[ruleSet.Name()] == ruleSet {
-			r.logger.Warn("rule-set ", ruleSet.Name(), " changed, but DNS rules keep using its previous content until restart")
+			r.logger.Warn("rule-set ", ruleSet.Name(), " changed, but DNS rules keep using the previous rule-set until restart")
 			r.dnsRetainedRuleSets = append(r.dnsRetainedRuleSets, ruleSet)
+			if remote, isRemote := ruleSet.(*R.RemoteRuleSet); isRemote {
+				remote.StartRetainedDNSRefresh()
+			}
 			continue
 		}
 		retiredRuleSets = append(retiredRuleSets, ruleSet)
