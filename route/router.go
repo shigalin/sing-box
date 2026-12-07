@@ -645,6 +645,12 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 		closeRuleSets(retiredRuleSets)
 		return nil
 	}
+	// Rule-sets kept for DNS also retry a watch that could not be attached.
+	for _, ruleSet := range r.dnsRetainedRuleSets {
+		if local, isLocal := ruleSet.(*R.LocalRuleSet); isLocal {
+			local.StartWatcher()
+		}
+	}
 	r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, newRuleSets)
 	r.network.Initialize(newRuleSets)
 	if r.ruleSetUpdater != nil {
