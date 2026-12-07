@@ -438,7 +438,7 @@ func inlineIPRuleSet(tag string, cidr string) option.RuleSet {
 				{
 					Type: C.RuleTypeDefault,
 					DefaultOptions: option.DefaultHeadlessRule{
-						IPCIDR: []string{cidr},
+						IPCIDR: []*badoption.Prefixable{common.Ptr(badoption.Prefixable(netip.MustParsePrefix(cidr)))},
 					},
 				},
 			},

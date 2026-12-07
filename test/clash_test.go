@@ -411,8 +411,8 @@ func testLargeDataWithPacketConnSize(t *testing.T, port uint16, chunkSize int, p
 		buf := make([]byte, 64*1024)
 
 		for i := 0; i < times; i++ {
-			_, addr, readErr := l.ReadFrom(buf)
-			rAddr = addr
+			var readErr error
+			_, rAddr, readErr = l.ReadFrom(buf)
 			if readErr != nil {
 				t.Log(readErr.Error())
 				return

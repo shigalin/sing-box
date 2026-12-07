@@ -2,6 +2,8 @@ package rule
 
 import (
 	"context"
+	"net/netip"
+	"os"
 	"sync/atomic"
 	"testing"
 
@@ -10,8 +12,10 @@ import (
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
+	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
 
 	"github.com/stretchr/testify/require"
 )
@@ -25,6 +29,28 @@ func (v *fakeDNSRuleSetUpdateValidator) ValidateRuleSetMetadataUpdate(tag string
 		return nil
 	}
 	return v.validate(tag, metadata)
+}
+
+func TestRuleSetCleanupPreservesMetadata(t *testing.T) {
+	t.Parallel()
+
+	ctx := filemanager.WithDefault(t.Context(), "", t.TempDir(), os.Getuid(), os.Getgid())
+	local := &LocalRuleSet{ctx: ctx, tag: "local"}
+	remote := &RemoteRuleSet{ctx: ctx, logger: logger.NOP(), tag: "remote", options: option.RuleSet{Format: C.RuleSetFormatSource}}
+	prefix := badoption.Prefixable(netip.MustParsePrefix("192.0.2.0/24"))
+	require.NoError(t, local.reloadRules([]option.HeadlessRule{{
+		Type:           C.RuleTypeDefault,
+		DefaultOptions: option.DefaultHeadlessRule{IPCIDR: []*badoption.Prefixable{&prefix}},
+	}}))
+	require.NoError(t, remote.loadBytes([]byte(`{"version":4,"rules":[{"ip_cidr":["192.0.2.0/24"]}]}`)))
+	for _, ruleSet := range []adapter.RuleSet{local, remote} {
+		t.Run(ruleSet.Name(), func(t *testing.T) {
+			require.NotEmpty(t, ruleSet.ExtractIPSet())
+			ruleSet.Cleanup()
+			require.Empty(t, ruleSet.ExtractIPSet())
+			require.True(t, ruleSet.Metadata().ContainsIPCIDRRule)
+		})
+	}
 }
 
 func TestLocalRuleSetReloadRulesRejectsInvalidUpdateBeforeCommit(t *testing.T) {
@@ -57,7 +83,7 @@ func TestLocalRuleSetReloadRulesRejectsInvalidUpdateBeforeCommit(t *testing.T) {
 	}})
 	require.NoError(t, err)
 	require.Equal(t, int32(1), callbackCount.Load())
-	require.False(t, ruleSet.metadata.ContainsDNSQueryTypeRule)
+	require.False(t, ruleSet.Metadata().ContainsDNSQueryTypeRule)
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "example.com"}))
 
 	err = ruleSet.reloadRules([]option.HeadlessRule{{
@@ -68,7 +94,7 @@ func TestLocalRuleSetReloadRulesRejectsInvalidUpdateBeforeCommit(t *testing.T) {
 	}})
 	require.ErrorContains(t, err, "dns conflict")
 	require.Equal(t, int32(1), callbackCount.Load())
-	require.False(t, ruleSet.metadata.ContainsDNSQueryTypeRule)
+	require.False(t, ruleSet.Metadata().ContainsDNSQueryTypeRule)
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "example.com"}))
 }
 
@@ -85,9 +111,11 @@ func TestRemoteRuleSetLoadBytesRejectsInvalidUpdateBeforeCommit(t *testing.T) {
 			return nil
 		},
 	})
+	ctx = filemanager.WithDefault(ctx, "", t.TempDir(), os.Getuid(), os.Getgid())
 	ruleSet := &RemoteRuleSet{
-		ctx: ctx,
-		tag: "dynamic-set",
+		ctx:    ctx,
+		logger: logger.NOP(),
+		tag:    "dynamic-set",
 		options: option.RuleSet{
 			Format: C.RuleSetFormatSource,
 		},
@@ -100,12 +128,12 @@ func TestRemoteRuleSetLoadBytesRejectsInvalidUpdateBeforeCommit(t *testing.T) {
 	err := ruleSet.loadBytes([]byte(`{"version":4,"rules":[{"domain":["example.com"]}]}`))
 	require.NoError(t, err)
 	require.Equal(t, int32(1), callbackCount.Load())
-	require.False(t, ruleSet.metadata.ContainsDNSQueryTypeRule)
+	require.False(t, ruleSet.Metadata().ContainsDNSQueryTypeRule)
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "example.com"}))
 
 	err = ruleSet.loadBytes([]byte(`{"version":4,"rules":[{"query_type":["A"]}]}`))
 	require.ErrorContains(t, err, "dns conflict")
 	require.Equal(t, int32(1), callbackCount.Load())
-	require.False(t, ruleSet.metadata.ContainsDNSQueryTypeRule)
+	require.False(t, ruleSet.Metadata().ContainsDNSQueryTypeRule)
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "example.com"}))
 }
