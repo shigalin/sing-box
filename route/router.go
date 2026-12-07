@@ -593,6 +593,10 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 				}
 			}
 		}
+		if r.started && requirements.process != process.FindLevelNone {
+			// Raise before the rules are published; it is lowered only after.
+			r.updatedRulesFindProcessLevel.Store(max(r.updatedRulesFindProcessLevel.Load(), uint32(requirements.process)))
+		}
 		r.ruleSetTags = collectRuleSetTags(rules, make(map[string]bool))
 		r.publishRules(newRules)
 		r.ruleOptions.Store(&rules)
@@ -633,7 +637,6 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 		r.needFindNeighbor = r.needFindNeighbor || requirements.neighbor
 		r.hasUpdatableRuleSet = r.hasUpdatableRuleSet || hasUpdatableRuleSet
 	} else {
-		r.updatedRulesFindProcessLevel.Store(uint32(rulesFindProcessLevel(rules)))
 		for _, ruleSet := range createdRuleSets {
 			ruleSet.RegisterCallback(func(adapter.RuleSet) {
 				r.updateRuleSetFindProcessLevel()
@@ -645,6 +648,7 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 			}
 		}
 		r.updateRuleSetFindProcessLevel()
+		r.updatedRulesFindProcessLevel.Store(uint32(rulesFindProcessLevel(rules)))
 	}
 	r.notifyRulesUpdated()
 	var retiredRuleSets []adapter.RuleSet
