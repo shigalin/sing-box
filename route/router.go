@@ -230,38 +230,13 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			}
 		}
 	case adapter.StartStateStart:
-		var startContext *adapter.HTTPStartContext
 		if len(r.ruleSets) > 0 {
 			monitor.Start("initialize rule-set")
-			startContext = adapter.NewHTTPStartContext()
-			var ruleSetStartGroup task.Group
-			for i, ruleSet := range r.ruleSets {
-				ruleSetInPlace := ruleSet
-				ruleSetStartGroup.Append0(func(ctx context.Context) error {
-					err := ruleSetInPlace.StartContext(ctx, startContext)
-					if err != nil {
-						return E.Cause(err, "initialize rule-set[", i, "]")
-					}
-					return nil
-				})
-			}
-			if C.IsIos {
-				ruleSetStartGroup.Concurrency(1)
-			} else {
-				ruleSetStartGroup.Concurrency(5)
-			}
-			ruleSetStartGroup.FastFail()
-			err := ruleSetStartGroup.Run(r.ctx)
+			err := startRuleSets(r.ctx, r.ruleSets)
 			monitor.Finish()
 			if err != nil {
 				return err
 			}
-			if C.IsIos {
-				debug.FreeOSMemory()
-			}
-		}
-		if startContext != nil {
-			startContext.Close()
 		}
 		r.dnsRuleSets = make(map[string]adapter.RuleSet)
 		for tag := range r.dnsRuleSetTags {
@@ -269,7 +244,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				r.dnsRuleSets[tag] = ruleSet
 			}
 		}
-		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.logger, r.ruleSets)
+		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.ruleSets)
 		scope.Add(r.closeRuleSetUpdater)
 		r.network.Initialize(r.ruleSets)
 		for _, ruleSet := range r.ruleSets {
@@ -587,6 +562,11 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 				r.updateRuleSetNeedFindProcess()
 			})
 		}
+		for _, ruleSet := range newRuleSets {
+			if local, isLocal := ruleSet.(*R.LocalRuleSet); isLocal && reusedRuleSets[ruleSet] {
+				local.StartWatcher()
+			}
+		}
 		r.updateRuleSetNeedFindProcess()
 	}
 	r.notifyRulesUpdated()
@@ -609,7 +589,7 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 		closeRuleSets(retiredRuleSets)
 		return nil
 	}
-	r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.logger, newRuleSets)
+	r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, newRuleSets)
 	r.network.Initialize(newRuleSets)
 	if r.ruleSetUpdater != nil {
 		r.ruleSetUpdater.Start()
@@ -685,7 +665,12 @@ func startRuleSets(ctx context.Context, ruleSets []adapter.RuleSet) error {
 	startContext := adapter.NewHTTPStartContext()
 	defer startContext.Close()
 	var ruleSetStartGroup task.Group
+	hasRemote := false
 	for _, ruleSet := range ruleSets {
+		if _, isLocal := ruleSet.(*R.LocalRuleSet); isLocal {
+			continue
+		}
+		hasRemote = true
 		ruleSetInPlace := ruleSet
 		ruleSetStartGroup.Append0(func(ctx context.Context) error {
 			err := ruleSetInPlace.StartContext(ctx, startContext)
@@ -700,12 +685,25 @@ func startRuleSets(ctx context.Context, ruleSets []adapter.RuleSet) error {
 	} else {
 		ruleSetStartGroup.Concurrency(5)
 	}
-	ruleSetStartGroup.FastFail()
-	err := ruleSetStartGroup.Run(ctx)
-	if err == nil && C.IsIos {
+	if hasRemote {
+		ruleSetStartGroup.FastFail()
+		if err := ruleSetStartGroup.Run(ctx); err != nil {
+			return err
+		}
+	}
+	// Local file watches are started and the files read again after remote
+	// downloads, before their contents are used to validate or publish rules.
+	for _, ruleSet := range ruleSets {
+		if local, isLocal := ruleSet.(*R.LocalRuleSet); isLocal {
+			if err := local.StartContext(ctx, startContext); err != nil {
+				return E.Cause(err, "initialize rule-set: ", local.Name())
+			}
+		}
+	}
+	if C.IsIos {
 		debug.FreeOSMemory()
 	}
-	return err
+	return nil
 }
 
 func closeRuleSets(ruleSets []adapter.RuleSet) {
