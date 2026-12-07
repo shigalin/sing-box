@@ -132,6 +132,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 	h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
+	conn = protectUoTConn(conn, h.service.Name(), metadata.Destination.Fqdn)
 	return h.router.RouteConnection(ctx, conn, metadata)
 }
 

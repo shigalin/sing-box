@@ -193,6 +193,7 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 	metadata.InboundType = h.Type()
 	//nolint:staticcheck
 	metadata.InboundDetour = h.listener.ListenOptions().Detour
+	conn = protectUoTConn(conn, h.service.Name(), metadata.Destination.Fqdn)
 	//nolint:staticcheck
 	if h.tracker != nil {
 		conn = h.tracker.TrackConnection(conn, metadata)
