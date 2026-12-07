@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/sagernet/fswatch"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
@@ -24,17 +25,18 @@ import (
 var _ adapter.RuleSet = (*LocalRuleSet)(nil)
 
 type LocalRuleSet struct {
-	ctx        context.Context
-	logger     logger.Logger
-	tag        string
-	content    atomic.Pointer[ruleSetContent]
-	fileFormat string
-	path       string
-	watch      *localRuleSetWatch
-	closed     bool
-	access     sync.Mutex
-	callbacks  list.List[adapter.RuleSetUpdateCallback]
-	refs       atomic.Int32
+	ctx          context.Context
+	logger       logger.Logger
+	tag          string
+	content      atomic.Pointer[ruleSetContent]
+	fileFormat   string
+	path         string
+	watcher      *fswatch.Watcher
+	reloadAccess sync.Mutex
+	closed       bool
+	access       sync.Mutex
+	callbacks    list.List[adapter.RuleSetUpdateCallback]
+	refs         atomic.Int32
 }
 
 func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
@@ -72,20 +74,52 @@ func (s *LocalRuleSet) String() string {
 	return s.content.Load().String()
 }
 
-func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
+func (s *LocalRuleSet) StartContext(context.Context, *adapter.HTTPStartContext) error {
+	s.StartWatcher()
 	return nil
 }
 
-func (s *LocalRuleSet) updateOnce() {
-	err := s.reloadFile()
+// StartWatcher is safe to retry after a watch could not be attached.
+func (s *LocalRuleSet) StartWatcher() {
+	if s.path == "" {
+		return
+	}
+	s.access.Lock()
+	if s.closed || s.watcher != nil {
+		s.access.Unlock()
+		return
+	}
+	watcher, err := fswatch.NewWatcher(fswatch.Options{
+		Path:     []string{s.path},
+		Callback: func(string) { s.reloadFileAndLog() },
+		Logger:   s.logger,
+	})
+	if err == nil {
+		err = watcher.Start()
+		if err == nil {
+			s.watcher = watcher
+		} else {
+			_ = watcher.Close()
+		}
+	}
+	s.access.Unlock()
 	if err != nil {
+		s.logger.Error(E.Cause(err, "watch rule-set file ", s.tag))
+	}
+	// Read after attaching the watcher so changes between constructor
+	// validation and the start of the watcher cannot be lost.
+	s.reloadFileAndLog()
+}
+
+func (s *LocalRuleSet) reloadFileAndLog() {
+	if err := s.reloadFile(); err != nil {
 		s.logger.Error(E.Cause(err, "reload rule-set ", s.tag))
-	} else {
-		s.Cleanup()
 	}
 }
 
 func (s *LocalRuleSet) reloadFile() error {
+	s.reloadAccess.Lock()
+	defer s.reloadAccess.Unlock()
 	var ruleSet option.PlainRuleSetCompat
 	switch s.fileFormat {
 	case C.RuleSetFormatSource, "":
@@ -136,7 +170,7 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 		return err
 	}
 	s.access.Lock()
-	// A shared watcher may already have copied this set for a reload.
+	// A watcher callback may still be loading the file during Close.
 	if s.closed {
 		s.access.Unlock()
 		return nil
@@ -194,11 +228,10 @@ func (s *LocalRuleSet) Close() error {
 	}
 	s.closed = true
 	s.content.Store(&ruleSetContent{})
+	watcher := s.watcher
+	s.watcher = nil
 	s.access.Unlock()
-	if s.watch != nil {
-		return s.watch.remove(s)
-	}
-	return nil
+	return common.Close(common.PtrOrNil(watcher))
 }
 
 func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {
