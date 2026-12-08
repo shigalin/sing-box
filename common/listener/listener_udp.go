@@ -25,9 +25,20 @@ func (l *Listener) ListenUDP() (net.PacketConn, error) {
 	return l.ListenUDPWithConfig(net.ListenConfig{})
 }
 
+func (l *Listener) ListenQUIC() (net.PacketConn, error) {
+	if runtime.GOOS == "linux" {
+		return l.listenUDP(net.ListenConfig{}, 16<<20)
+	}
+	return l.ListenUDP()
+}
+
 func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.PacketConn, error) {
+	return l.listenUDP(listenConfig, UDPSocketBufferSize())
+}
+
+func (l *Listener) listenUDP(listenConfig net.ListenConfig, bufferSize int) (net.PacketConn, error) {
 	bindAddr := M.SocksaddrFrom(l.listenOptions.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})), l.listenOptions.ListenPort)
-	listenConfig.Control = control.Append(listenConfig.Control, control.UDPSocketBuffer(UDPSocketBufferSize()))
+	listenConfig.Control = control.Append(listenConfig.Control, control.UDPSocketBuffer(bufferSize))
 	var followInterface func(conn syscall.Conn)
 	if l.listenOptions.BindInterface != "" {
 		var bindFunc control.Func
