@@ -23,7 +23,9 @@ func (m *staticDefaultInterfaceMonitor) DefaultInterface() *control.Interface {
 }
 
 // A server that binds default_interface keeps the network up while that
-// interface is missing, as long as the host has a default interface.
+// interface is missing, whatever the host's default interface does. The fixed
+// interface mode does not watch the host's default interface, so the result
+// must not depend on it.
 func TestMissingBindInterfaceDoesNotPauseNetwork(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -34,8 +36,8 @@ func TestMissingBindInterfaceDoesNotPauseNetwork(t *testing.T) {
 	}{
 		{name: "default interface present", defaultInterface: &control.Interface{Index: 2, Name: "eth0"}, wantPaused: false},
 		{name: "wakes a paused network", defaultInterface: &control.Interface{Index: 2, Name: "eth0"}, pausedBefore: true, wantPaused: false},
-		// Control: without any default interface the network still pauses.
-		{name: "no default interface", wantPaused: true},
+		{name: "no default interface", wantPaused: false},
+		{name: "no default interface wakes a paused network", pausedBefore: true, wantPaused: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := pause.WithDefaultManager(context.Background())
@@ -55,4 +57,21 @@ func TestMissingBindInterfaceDoesNotPauseNetwork(t *testing.T) {
 			require.Equal(t, tc.wantPaused, manager.pauseManager.IsNetworkPaused())
 		})
 	}
+}
+
+// Control: without default_interface a missing default interface still
+// pauses the network.
+func TestMissingDefaultInterfacePausesNetwork(t *testing.T) {
+	t.Parallel()
+	ctx := pause.WithDefaultManager(context.Background())
+	manager := &NetworkManager{
+		logger:           logger.NOP(),
+		pauseManager:     pause.ManagerFromContext(ctx),
+		interfaceMonitor: &staticDefaultInterfaceMonitor{},
+		startedCtx:       ctx,
+	}
+	manager.interfaceUpdateAccess.Lock()
+	manager.dispatchInterfaceUpdateLocked()
+	manager.interfaceUpdateAccess.Unlock()
+	require.True(t, manager.pauseManager.IsNetworkPaused())
 }
