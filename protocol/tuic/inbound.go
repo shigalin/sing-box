@@ -160,7 +160,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		scope.Add(h.tlsConfig.Close)
 	}
-	packetConn, err := h.listener.ListenUDP()
+	packetConn, err := h.listener.ListenQUIC()
 	if err != nil {
 		return err
 	}
