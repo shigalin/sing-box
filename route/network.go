@@ -589,6 +589,9 @@ func (r *NetworkManager) dispatchInterfaceUpdateLocked() {
 		defaultInterface = r.interfaceMonitor.DefaultInterface()
 	}
 	if defaultInterface == nil {
+		if r.keepNetworkWithoutBindInterface() {
+			return
+		}
 		r.pauseManager.NetworkPause()
 		r.logger.Error("missing default interface")
 		return
@@ -695,4 +698,19 @@ func (r *NetworkManager) cancelPowerUpdate() {
 
 func (r *NetworkManager) OnPackagesUpdated(packages int, sharedUsers int) {
 	r.logger.Info("updated packages list: ", packages, " packages, ", sharedUsers, " shared users")
+}
+
+// keepNetworkWithoutBindInterface keeps the network awake while the
+// default_interface is missing but the host still has a default interface.
+// Upstream 3f5816f6e pauses the network instead, which takes down WireGuard
+// endpoints and URLTest probes that do not use that interface. Before it, a
+// missing default_interface failed only the connections bound to it. Dials
+// bound to the missing interface still fail.
+func (r *NetworkManager) keepNetworkWithoutBindInterface() bool {
+	if r.autoDetectInterface || r.defaultOptions.BindInterface == "" || r.interfaceMonitor == nil || r.interfaceMonitor.DefaultInterface() == nil {
+		return false
+	}
+	r.pauseManager.NetworkWake()
+	r.logger.Error("missing bind interface ", r.defaultOptions.BindInterface)
+	return true
 }
