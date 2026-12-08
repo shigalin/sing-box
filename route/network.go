@@ -701,13 +701,14 @@ func (r *NetworkManager) OnPackagesUpdated(packages int, sharedUsers int) {
 }
 
 // keepNetworkWithoutBindInterface keeps the network awake while the
-// default_interface is missing but the host still has a default interface.
-// Upstream 3f5816f6e pauses the network instead, which takes down WireGuard
-// endpoints and URLTest probes that do not use that interface. Before it, a
-// missing default_interface failed only the connections bound to it. Dials
-// bound to the missing interface still fail.
+// default_interface is missing. Upstream 3f5816f6e pauses the network instead,
+// which takes down WireGuard endpoints and URLTest probes that do not use that
+// interface. Before it, a missing default_interface failed only the
+// connections bound to it. The fixed interface mode does not watch the host's
+// default interface, so the decision must not depend on it. Dials bound to the
+// missing interface still fail.
 func (r *NetworkManager) keepNetworkWithoutBindInterface() bool {
-	if r.autoDetectInterface || r.defaultOptions.BindInterface == "" || r.interfaceMonitor == nil || r.interfaceMonitor.DefaultInterface() == nil {
+	if r.autoDetectInterface || r.defaultOptions.BindInterface == "" {
 		return false
 	}
 	r.pauseManager.NetworkWake()
