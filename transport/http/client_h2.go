@@ -62,6 +62,8 @@ func (c *Client) connectHTTP2(ctx context.Context, destination M.Socksaddr) (net
 }
 
 func (c *Client) openHTTP2(ctx context.Context, request http2client.Request) (*http2client.StreamConn, net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	stream, fallback, err := c.http2.Open(ctx, request)
 	if err != nil || fallback != nil {
 		return nil, fallback, err
@@ -80,6 +82,8 @@ func (c *Client) openHTTP2(ctx context.Context, request http2client.Request) (*h
 }
 
 func (c *Client) connectAndClose(ctx context.Context, conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	result, err := c.connect(ctx, conn, destination)
 	if err != nil {
 		conn.Close()
