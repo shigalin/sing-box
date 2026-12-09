@@ -26,6 +26,13 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 var _ adapter.Outbound = (*Outbound)(nil)
 
+// handshakeTimeout bounds dialing the server and the SOCKS handshake.
+// Upstream 67e6c92cd removed the client's handshake timeout, and the route
+// gives outbound dials no deadline, so a server that accepts TCP and never
+// answers held the connection until the server closed it.
+// This is an exception to the fork rule; see the commit message.
+var handshakeTimeout = C.TCPTimeout
+
 type Outbound struct {
 	outbound.Adapter
 	dnsRouter adapter.DNSRouter
@@ -71,6 +78,8 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
@@ -97,6 +106,8 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	if h.uotClient != nil {
 		h.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
 		return h.uotClient.ListenPacket(ctx, destination)

@@ -163,6 +163,8 @@ func (c *http3ClientImpl) openRequestStream(ctx context.Context, extendedConnect
 		if err != nil {
 			return nil, nil, err
 		}
+		ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+		defer cancel()
 		if extendedConnect {
 			select {
 			case <-conn.ReceivedSettings():
@@ -206,6 +208,8 @@ func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request,
 	if err != nil {
 		return nil, nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	stop := context.AfterFunc(ctx, func() {
 		stream.CancelRead(0)
 		stream.CancelWrite(0)

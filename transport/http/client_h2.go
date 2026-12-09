@@ -115,6 +115,8 @@ func (c *Client) connectHTTP2(ctx context.Context, session *http2Session, destin
 }
 
 func (c *Client) roundTripHTTP2(ctx context.Context, session *http2Session, request *http.Request, destination M.Socksaddr) (*clientStreamConn, error) {
+	ctx, cancelHandshake := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancelHandshake()
 	keepSession := adapter.KeepSessionFromContext(ctx)
 	pipeReader, pipeWriter := pipe.Pipe()
 	streamCtx, cancel := context.WithCancel(context.Background())
@@ -164,6 +166,8 @@ func isExtendedConnectNotSupported(err error) bool {
 }
 
 func (c *Client) connectAndClose(ctx context.Context, conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	result, err := c.connect(ctx, conn, destination)
 	if err != nil {
 		conn.Close()
