@@ -54,7 +54,7 @@ type pskContextKey struct{}
 
 const (
 	pskHintSources    = 4096
-	pskHintsPerSource = 4
+	pskHintsPerSource = 8
 )
 
 // rememberSource requires access to be held for writing.

@@ -125,7 +125,7 @@ connections wait for a slot only after data arrives. A slot is held for at most
 256 candidates of one header size and then offered to the next waiting source,
 so the wait for a turn does not grow with the user count; a lookup that already
 started resumes ahead of new lookups from its own source and is not closed
-because the queue filled up meanwhile. Source hints (up to four
+because the queue filled up meanwhile. Source hints (up to eight
 users per source, 4096 addresses) are still verified cryptographically on every
 connection and are checked outside those slots when enough header bytes exist.
 Authentication admission also bounds pending connections and queued lookups
