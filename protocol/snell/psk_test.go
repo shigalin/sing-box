@@ -244,14 +244,20 @@ func TestPSKReturningSourceNeedsNoProbeSlot(t *testing.T) {
 func TestPSKSourceHintsAreBounded(t *testing.T) {
 	state := &pskState{hints: make(map[netip.Addr][]*pskEntry)}
 	source := netip.MustParseAddr("192.0.2.1")
-	entries := make([]*pskEntry, pskHintsPerSource+1)
+	entries := make([]*pskEntry, 9)
 	for i := range entries {
 		entries[i] = &pskEntry{name: strconv.Itoa(i)}
 		state.rememberSource(source, entries[i])
 	}
-	require.Equal(t, []*pskEntry{entries[4], entries[3], entries[2], entries[1]}, state.hints[source])
+	require.Equal(t, []*pskEntry{
+		entries[8], entries[7], entries[6], entries[5],
+		entries[4], entries[3], entries[2], entries[1],
+	}, state.hints[source])
 	state.rememberSource(source, entries[2])
-	require.Equal(t, []*pskEntry{entries[2], entries[4], entries[3], entries[1]}, state.hints[source])
+	require.Equal(t, []*pskEntry{
+		entries[2], entries[8], entries[7], entries[6],
+		entries[5], entries[4], entries[3], entries[1],
+	}, state.hints[source])
 	state.rememberSource(netip.Addr{}, entries[0])
 	for i := 0; i < pskHintSources+8; i++ {
 		state.rememberSource(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), entries[0])
