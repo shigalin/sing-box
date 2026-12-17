@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -168,6 +169,8 @@ func TestHTTPForwardHTTP2Scheme(t *testing.T) {
 	// Keep the authority and path identical. TLS to the proxy doesn't imply
 	// TLS to the origin, and an HTTPS target must never be sent in cleartext.
 	request.URL.Scheme = "https"
+	// An ordinary header must not override the HTTP/2 pseudo-header.
+	request.Header.Set("Proxy-Scheme", "http")
 	response, err := clientConn.RoundTrip(request)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
@@ -176,6 +179,7 @@ func TestHTTPForwardHTTP2Scheme(t *testing.T) {
 
 	request = request.Clone(ctx)
 	request.URL.Scheme = "http"
+	request.Header.Set("Proxy-Scheme", "https")
 	response, err = clientConn.RoundTrip(request)
 	require.NoError(t, err)
 	defer response.Body.Close()
@@ -184,6 +188,41 @@ func TestHTTPForwardHTTP2Scheme(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "hello", string(body))
 	require.EqualValues(t, 1, origin.connections.Load())
+	testHTTP2ForwardHeaderBytes(t, clientConn, origin)
+}
+
+func newHTTP2ForwardRequest(t *testing.T, origin *forwardOrigin) *http.Request {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin.url("/hello"), nil)
+	require.NoError(t, err)
+	req.Header.Set("User-Agent", "")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Proxy-Authorization", proxyAuthorization)
+	return req
+}
+
+func testHTTP2ForwardHeaderBytes(t *testing.T, cc *http2.ClientConn, origin *forwardOrigin) {
+	t.Helper()
+	req := newHTTP2ForwardRequest(t, origin)
+	// Go advertises MaxHeaderBytes plus ten 32-byte field allowances.
+	remaining := (1 << 20) + 10*32
+	for name, value := range map[string]string{
+		":method": req.Method, ":authority": req.Host, ":scheme": req.URL.Scheme, ":path": req.URL.Path,
+		"proxy-authorization": proxyAuthorization, "accept-encoding": "identity",
+	} {
+		remaining -= 32 + len(name) + len(value)
+	}
+	for i := 32; i > 0; i-- {
+		size := remaining / i
+		req.Header.Add("X-Fill", strings.Repeat("a", size-32-len("x-fill")))
+		remaining -= size
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	res, err := cc.RoundTrip(req.WithContext(ctx))
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, http.StatusOK, res.StatusCode)
 }
 
 type http2ProxyServer struct {
@@ -388,7 +427,8 @@ func TestHTTPForwardEarlyResponse(t *testing.T) {
 	require.Equal(t, "ok", string(body))
 }
 
-func TestHTTPInboundHTTP2Cleartext(t *testing.T) {
+func startCleartextHTTP2Inbound(t *testing.T) {
+	t.Helper()
 	startInstance(t, option.Options{
 		Inbounds: []option.Inbound{
 			{
@@ -405,6 +445,10 @@ func TestHTTPInboundHTTP2Cleartext(t *testing.T) {
 		},
 		Outbounds: []option.Outbound{{Type: C.TypeDirect}},
 	})
+}
+
+func TestHTTPInboundHTTP2Cleartext(t *testing.T) {
+	startCleartextHTTP2Inbound(t)
 	origin := newForwardOrigin(t)
 	http1Conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(int(serverPort)))
 	require.NoError(t, err)
@@ -453,6 +497,7 @@ func TestHTTPInboundHTTP2Cleartext(t *testing.T) {
 	forwardResponse.Body.Close()
 	require.Equal(t, http.StatusBadRequest, forwardResponse.StatusCode)
 	require.Equal(t, before, origin.connections.Load())
+	testHTTP2ForwardHeaderBytes(t, clientConn, origin)
 }
 
 func TestHTTPOutboundHTTP2Deadline(t *testing.T) {

@@ -61,6 +61,11 @@ func (c *statedConn) ConnectionState() tls.ConnectionState {
 func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
 	serveConn := reader.cachedConn(conn)
 	stater, isStater := conn.(connectionStater)
+	var proxyConn *http2ProxyConn
+	if handler != nil {
+		proxyConn = newHTTP2ProxyConn(serveConn)
+		serveConn = proxyConn
+	}
 	if isStater && serveConn != conn {
 		serveConn = &statedConn{Conn: serveConn, stater: stater}
 	}
@@ -70,9 +75,10 @@ func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, 
 			MaxHeaderBytes: maxHeaderBytes,
 		},
 		Handler: &httpHandler{
-			server:  s,
-			handler: handler,
-			source:  source,
+			proxyConn: proxyConn,
+			server:    s,
+			handler:   handler,
+			source:    source,
 		},
 	})
 	if onClose != nil {
@@ -81,9 +87,10 @@ func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, 
 }
 
 type httpHandler struct {
-	server  *Server
-	handler Handler
-	source  M.Socksaddr
+	proxyConn *http2ProxyConn
+	server    *Server
+	handler   Handler
+	source    M.Socksaddr
 }
 
 func (h *httpHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
@@ -163,7 +170,7 @@ func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWrit
 
 func (h *httpHandler) serveForward(ctx context.Context, writer http.ResponseWriter, request *http.Request, source M.Socksaddr) {
 	if request.ProtoMajor == 2 {
-		request.URL.Scheme = "http"
+		request.URL.Scheme = h.proxyConn.requestScheme(request.Body)
 	} else if request.URL.Scheme == "" {
 		// quic-go/http3 clears Request.TLS for :scheme=http.
 		if request.TLS != nil {
