@@ -207,6 +207,34 @@ func (r *Recorder) Close() error {
 	return os.RemoveAll(r.draftPath)
 }
 
+func (r *Recorder) Relocate(basePath string) {
+	r.snapshotAccess.Lock()
+	defer r.snapshotAccess.Unlock()
+	r.access.Lock()
+	defer r.access.Unlock()
+	if basePath == r.basePath {
+		return
+	}
+	if r.draftCreated {
+		r.releaseDraftLocked()
+		os.RemoveAll(r.draftPath)
+		r.draftCreated = false
+	}
+	r.basePath = basePath
+	r.draftPath = filepath.Join(basePath, DraftDirectoryName)
+	r.carriedState = nil
+	r.hasRow = false
+	r.denseUntil = time.Time{}
+	r.previousGCCycles = 0
+	r.snapshotSequence = 0
+	r.automaticSnapshots = 0
+	r.lastSnapshotAt = make(map[string]time.Time)
+	r.status = ReportStatus{StartedAt: time.Now()}
+	if r.started && !r.closed {
+		PromoteDraft(basePath, r.acceptDraft)
+	}
+}
+
 func (r *Recorder) releaseDraftLocked() {
 	if r.draftLock == nil {
 		return
@@ -222,7 +250,7 @@ func (r *Recorder) WriteReport() error {
 		sample.availableKnown = true
 		sample.available = memory.Available()
 	}
-	err := r.snapshot(SnapshotReasonManual, sample, false, true)
+	err := r.snapshot(SnapshotReasonManual, sample, true, true)
 	if err != nil {
 		return E.Cause(err, "write snapshot")
 	}
