@@ -98,6 +98,19 @@ func (m *Manager) DefaultTransport() adapter.HTTPTransport {
 }
 
 func (m *Manager) ResolveTransport(ctx context.Context, logger logger.ContextLogger, options option.HTTPClientOptions) (adapter.HTTPTransport, error) {
+	transport, err := m.resolveTransport(ctx, logger, options)
+	if err != nil {
+		return nil, err
+	}
+	if owner, ok := ctx.Value(inboundKey{}).(*InboundTransports); ok {
+		client := &inboundTransport{HTTPTransport: transport, manager: m}
+		owner.clients = append(owner.clients, client)
+		return client, nil
+	}
+	return transport, nil
+}
+
+func (m *Manager) resolveTransport(ctx context.Context, logger logger.ContextLogger, options option.HTTPClientOptions) (adapter.HTTPTransport, error) {
 	if options.Tag != "" {
 		if options.ResolveOnDetour {
 			define, loaded := m.defines[options.Tag]
