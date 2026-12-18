@@ -42,6 +42,7 @@ type RemoteRuleSet struct {
 	initialPath    string
 	options        option.RuleSet
 	updateInterval time.Duration
+	transport      adapter.HTTPTransport
 	httpClient     *http.Client
 	content        atomic.Pointer[ruleSetContent]
 	// updateAccess serializes fetches and guards lastUpdated and lastEtag:
@@ -118,6 +119,7 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 		return E.Cause(err, "create rule-set http client")
 	}
 	startContext.Register(transport)
+	s.transport = transport
 	s.httpClient = &http.Client{Transport: transport}
 	// A cached seed can have a zero lastUpdated and still be usable at
 	// startup. The zero timestamp schedules an immediate refresh.
@@ -159,6 +161,7 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 	if !loaded {
 		err = s.fetch(ctx, true)
 		if err != nil {
+			s.releaseTransport()
 			return E.Cause(err, "initial rule-set: ", s.tag)
 		}
 	}
@@ -269,6 +272,9 @@ func (s *RemoteRuleSet) nextUpdate() time.Time {
 func (s *RemoteRuleSet) updateOnce() {
 	s.updateAccess.Lock()
 	defer s.updateAccess.Unlock()
+	if s.ctx.Err() != nil || s.transport == nil {
+		return
+	}
 	err := s.fetch(s.ctx, false)
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
@@ -408,9 +414,27 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
 	return defaultTransport, nil
 }
 
+func (s *RemoteRuleSet) releaseTransport() {
+	s.updateAccess.Lock()
+	transport := s.transport
+	s.transport = nil
+	s.updateAccess.Unlock()
+	if transport == nil {
+		return
+	}
+	if releaser, ok := service.FromContext[adapter.HTTPClientManager](s.ctx).(interface {
+		ReleaseTransport(adapter.HTTPTransport)
+	}); ok {
+		releaser.ReleaseTransport(transport)
+	} else {
+		transport.CloseIdleConnections()
+	}
+}
+
 func (s *RemoteRuleSet) Close() error {
 	s.content.Store(&ruleSetContent{})
 	s.cancel()
+	s.releaseTransport()
 	return nil
 }
 

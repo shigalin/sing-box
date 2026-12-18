@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -144,6 +145,20 @@ func (m *Manager) trackTransport(transport *ManagedTransport) {
 	m.access.Lock()
 	defer m.access.Unlock()
 	m.managedTransports = append(m.managedTransports, transport)
+}
+
+func (m *Manager) ReleaseTransport(transport adapter.HTTPTransport) {
+	if transport == nil {
+		return
+	}
+	if dedicated, ok := transport.(*ManagedTransport); ok {
+		m.access.Lock()
+		if index := slices.Index(m.managedTransports, dedicated); index >= 0 {
+			m.managedTransports = slices.Delete(m.managedTransports, index, index+1)
+		}
+		m.access.Unlock()
+	}
+	transport.CloseIdleConnections()
 }
 
 func (m *Manager) resolveShared(tag string) (*sharedManagedTransport, error) {
