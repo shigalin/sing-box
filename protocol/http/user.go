@@ -1,6 +1,10 @@
 package http
 
 import (
+	"context"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/auth"
 )
 
@@ -14,4 +18,11 @@ func (h *Inbound) UpdateUsers(users []auth.User) error {
 	}
 	h.authenticator.Store(authenticator)
 	return nil
+}
+
+// A user router tracks streams from authentication through dispatch, including
+// the blocking UoT header read. Install the decoder inside its tracking layer.
+type userRouter interface {
+	HTTPConnectionRouter(log.ContextLogger) adapter.ConnectionRouterEx
+	HTTPUserContext(context.Context, string) context.Context
 }
