@@ -2,16 +2,19 @@ package naive
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"math/rand"
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/baderror"
 	"github.com/sagernet/sing/common/buf"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/rw"
 )
@@ -186,6 +189,10 @@ type naiveH2Conn struct {
 	reader        io.Reader
 	writer        io.Writer
 	flusher       http.Flusher
+	controller    *http.ResponseController
+	writeAccess   sync.Mutex
+	writing       bool
+	serverClosed  bool
 	remoteAddress net.Addr
 	paddingConn
 }
@@ -196,18 +203,54 @@ func (c *naiveH2Conn) Read(p []byte) (n int, err error) {
 }
 
 func (c *naiveH2Conn) Write(p []byte) (n int, err error) {
+	if c.controller != nil {
+		c.writeAccess.Lock()
+		if c.serverClosed {
+			c.writeAccess.Unlock()
+			return 0, net.ErrClosed
+		}
+		c.writing = true
+		c.writeAccess.Unlock()
+	}
 	n, err = c.writeChunked(c.writer, p)
 	if err == nil {
 		c.flusher.Flush()
+	}
+	if c.controller != nil {
+		c.writeAccess.Lock()
+		c.writing = false
+		closed := c.serverClosed
+		c.writeAccess.Unlock()
+		if err != nil && closed {
+			return n, net.ErrClosed
+		}
 	}
 	return n, wrapError(err)
 }
 
 func (c *naiveH2Conn) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
+	if c.controller != nil {
+		c.writeAccess.Lock()
+		if c.serverClosed {
+			c.writeAccess.Unlock()
+			return net.ErrClosed
+		}
+		c.writing = true
+		c.writeAccess.Unlock()
+	}
 	err := c.writeBufferWithPadding(c.writer, buffer)
 	if err == nil {
 		c.flusher.Flush()
+	}
+	if c.controller != nil {
+		c.writeAccess.Lock()
+		c.writing = false
+		closed := c.serverClosed
+		c.writeAccess.Unlock()
+		if err != nil && closed {
+			return net.ErrClosed
+		}
 	}
 	return wrapError(err)
 }
@@ -221,7 +264,19 @@ func wrapError(err error) error {
 }
 
 func (c *naiveH2Conn) Close() error {
-	return common.Close(c.reader, c.writer)
+	var err error
+	if c.controller != nil {
+		c.writeAccess.Lock()
+		c.serverClosed = true
+		writing := c.writing
+		c.writeAccess.Unlock()
+		if writing {
+			if deadlineErr := c.controller.SetWriteDeadline(time.Now()); deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
+				err = deadlineErr
+			}
+		}
+	}
+	return E.Errors(err, common.Close(c.reader, c.writer))
 }
 
 func (c *naiveH2Conn) LocalAddr() net.Addr                { return M.Socksaddr{} }
