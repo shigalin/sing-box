@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/certificate"
+	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -25,6 +27,19 @@ type Manager struct {
 	stage        adapter.StartStage
 	inbounds     []adapter.Inbound
 	inboundByTag map[string]adapter.Inbound
+	resources    map[string]*inboundResources
+}
+
+type inboundResources struct {
+	providers  certificate.InboundProviders
+	transports httpclient.InboundTransports
+}
+
+func (r *inboundResources) close() error {
+	// Stop the workers before releasing their transports.
+	err := r.providers.Close()
+	r.transports.Close()
+	return err
 }
 
 func NewManager(registry adapter.InboundRegistry, endpoint adapter.EndpointManager) *Manager {
@@ -32,6 +47,7 @@ func NewManager(registry adapter.InboundRegistry, endpoint adapter.EndpointManag
 		registry:     registry,
 		endpoint:     endpoint,
 		inboundByTag: make(map[string]adapter.Inbound),
+		resources:    make(map[string]*inboundResources),
 	}
 }
 
@@ -63,13 +79,14 @@ func (m *Manager) Close() error {
 	}
 	m.started = false
 	scope := m.scope
+	m.scope = nil
 	inbounds := m.inbounds
 	m.inbounds = nil
 	m.inboundByTag = make(map[string]adapter.Inbound)
 	m.access.Unlock()
 	var err error
 	for _, inbound := range inbounds {
-		err = E.Errors(err, scope.CloseChild(inbound))
+		err = E.Errors(err, m.closeInbound(scope, inbound))
 	}
 	return err
 }
@@ -103,12 +120,19 @@ func (m *Manager) Remove(tag string) error {
 	}
 	m.removeLocked(inbound)
 	scope := m.scope
-	started := m.started
 	m.access.Unlock()
-	if !started {
-		return nil
+	return m.closeInbound(scope, inbound)
+}
+
+// Called under updateAccess. Stop accepting before releasing the provider.
+func (m *Manager) closeInbound(scope *adapter.Scope, inbound adapter.Inbound) error {
+	var err error
+	if scope != nil {
+		err = scope.CloseChild(inbound)
 	}
-	return scope.CloseChild(inbound)
+	resources := m.resources[inbound.Tag()]
+	delete(m.resources, inbound.Tag())
+	return E.Errors(err, resources.close())
 }
 
 // Create creates an inbound and adds it. If the manager is started, a running
@@ -119,9 +143,11 @@ func (m *Manager) Remove(tag string) error {
 // users that inbound had been updated to, so creating it again from what it
 // was created from could let removed users back in. The caller restores it.
 func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, inboundType string, options any) error {
+	var resources inboundResources
+	ctx = resources.transports.Context(resources.providers.Context(ctx))
 	inbound, err := m.registry.Create(ctx, router, logger, tag, inboundType, options)
 	if err != nil {
-		return err
+		return E.Errors(err, resources.close())
 	}
 	m.updateAccess.Lock()
 	defer m.updateAccess.Unlock()
@@ -133,20 +159,28 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 	if !started {
 		defer m.access.Unlock()
 		if loaded {
-			return E.New("duplicate inbound tag: ", tag)
+			return E.Errors(E.New("duplicate inbound tag: ", tag), resources.close())
 		}
+		resources.providers.Register()
+		m.resources[inbound.Tag()] = &resources
 		m.addLocked(inbound)
 		return nil
 	}
 	m.access.Unlock()
 	var closeErr error
 	if loaded {
-		closeErr = scope.CloseChild(existing)
+		closeErr = m.closeInbound(scope, existing)
 		if closeErr != nil {
 			closeErr = E.Cause(closeErr, "close ", inboundName(existing))
 		}
 	}
-	err = startInbound(scope, stage, inbound)
+	err = resources.providers.Start()
+	if err == nil {
+		err = startInbound(scope, stage, inbound)
+	}
+	if err != nil {
+		err = E.Errors(err, resources.close())
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 	if err != nil {
@@ -155,6 +189,8 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 		}
 		return E.Errors(err, closeErr)
 	}
+	resources.providers.Register()
+	m.resources[inbound.Tag()] = &resources
 	if loaded {
 		m.replaceLocked(existing, inbound)
 	} else {
