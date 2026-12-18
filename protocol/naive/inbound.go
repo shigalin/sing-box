@@ -205,6 +205,7 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			reader:        request.Body,
 			writer:        writer,
 			flusher:       writer.(http.Flusher),
+			controller:    http.NewResponseController(writer),
 			remoteAddress: source,
 		}, userName, source, destination)
 	}
