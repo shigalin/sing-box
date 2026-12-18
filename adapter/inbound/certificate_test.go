@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -130,7 +131,12 @@ func TestInboundCertificateProvider(t *testing.T) {
 	var opts option.HTTPInboundOptions
 	opts.ListenPort = uint16(busy.Addr().(*net.TCPAddr).Port)
 	opts.TLS = &option.InboundTLSOptions{Enabled: true, CertificateProvider: inline(blocked)}
-	require.ErrorIs(t, manager.Create(ctx, nil, logger, "one", C.TypeHTTP, &opts), syscall.EADDRINUSE)
+	addrInUse := syscall.EADDRINUSE
+	if runtime.GOOS == "windows" {
+		// Winsock returns WSAEADDRINUSE, distinct from Go's synthetic EADDRINUSE.
+		addrInUse = syscall.Errno(10048)
+	}
+	require.ErrorIs(t, manager.Create(ctx, nil, logger, "one", C.TypeHTTP, &opts), addrInUse)
 	require.Equal(t, adapter.ListStartStages, blocked.stages)
 	require.Equal(t, 1, blocked.closed)
 	checkClients(0)
