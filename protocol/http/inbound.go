@@ -56,7 +56,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	var userContext func(context.Context, string) context.Context
 	var connections adapter.ConnectionRouterEx
-	if users, ok := router.(userRouter); ok {
+	if users, ok := router.(adapter.HTTPUserRouter); ok {
 		connections = users.HTTPConnectionRouter(logger)
 		userContext = users.HTTPUserContext
 	} else {

@@ -43,6 +43,7 @@ type Inbound struct {
 	inbound.Adapter
 	ctx              context.Context
 	router           adapter.ConnectionRouterEx
+	userContext      func(context.Context, string) context.Context
 	logger           logger.ContextLogger
 	options          option.NaiveInboundOptions
 	listener         *listener.Listener
@@ -57,7 +58,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	inbound := &Inbound{
 		Adapter: inbound.NewAdapter(C.TypeNaive, tag),
 		ctx:     ctx,
-		router:  uot.NewRouter(router, logger),
 		logger:  logger,
 		options: options,
 		listener: listener.New(listener.Options{
@@ -67,6 +67,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}),
 		networkIsDefault: options.Network == "",
 		network:          options.Network.Build(),
+	}
+	if users, ok := router.(adapter.HTTPUserRouter); ok {
+		inbound.router = users.HTTPConnectionRouter(logger)
+		inbound.userContext = users.HTTPUserContext
+	} else {
+		inbound.router = uot.NewRouter(router, logger)
 	}
 	inbound.authenticator.Store(auth.NewAuthenticator(options.Users))
 	if common.Contains(inbound.network, N.NetworkUDP) {
@@ -160,8 +166,21 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 	userName, password, authOk := badhttp.ParseBasicAuth(request.Header.Get("Proxy-Authorization"))
 	if authOk {
+		// The grant and credentials must belong to the same update, even
+		// if a candidate is rolled back while waiting for its grant.
 		authenticator := n.authenticator.Load()
-		authOk = authenticator != nil && authenticator.Verify(userName, password)
+		if n.userContext != nil {
+			for {
+				stamped := n.userContext(ctx, userName)
+				current := n.authenticator.Load()
+				if current == authenticator {
+					ctx = stamped
+					break
+				}
+				authenticator = current
+			}
+		}
+		authOk = ctx.Err() == nil && authenticator != nil && authenticator.Verify(userName, password)
 	}
 	if !authOk {
 		rejectHTTP(writer, http.StatusProxyAuthRequired)
