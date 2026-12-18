@@ -30,11 +30,6 @@ func (s *Server) authenticate(ctx context.Context, request *http.Request, header
 		return ctx, nil
 	}
 	username, password, valid := badhttp.ParseBasicAuth(request.Header.Get(headerName))
-	// Capture before loading the credentials: a concurrent replacement may
-	// invalidate this request, but cannot attach a later grant to old auth.
-	if valid && s.userContext != nil {
-		ctx = s.userContext(ctx, username)
-	}
 	authenticator := s.authenticator
 	if s.loadAuthenticator != nil {
 		authenticator = s.loadAuthenticator()
@@ -45,7 +40,18 @@ func (s *Server) authenticate(ctx context.Context, request *http.Request, header
 	if !valid {
 		return nil, E.New("authentication failed: missing or malformed ", headerName)
 	}
-	if !authenticator.Verify(username, password) {
+	if s.userContext != nil {
+		ctx = s.userContext(ctx, username)
+		// A reload can finish while capturing a grant. Reject credentials
+		// absent on either side instead of acknowledging a mismatched pair.
+		if s.loadAuthenticator != nil {
+			current := s.loadAuthenticator()
+			if current != authenticator && (current == nil || !current.Verify(username, password)) {
+				return nil, E.New("authentication changed")
+			}
+		}
+	}
+	if ctx.Err() != nil || !authenticator.Verify(username, password) {
 		return nil, E.New("authentication failed: username=", username)
 	}
 	return auth.ContextWithUser(ctx, username), nil
