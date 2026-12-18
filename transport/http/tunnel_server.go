@@ -26,6 +26,15 @@ type TunnelRequest interface {
 }
 
 func (s *Server) authenticate(ctx context.Context, request *http.Request, headerName string) (context.Context, error) {
+	if s.authenticator == nil && s.loadAuthenticator == nil {
+		return ctx, nil
+	}
+	username, password, valid := badhttp.ParseBasicAuth(request.Header.Get(headerName))
+	// Capture before loading the credentials: a concurrent replacement may
+	// invalidate this request, but cannot attach a later grant to old auth.
+	if valid && s.userContext != nil {
+		ctx = s.userContext(ctx, username)
+	}
 	authenticator := s.authenticator
 	if s.loadAuthenticator != nil {
 		authenticator = s.loadAuthenticator()
@@ -33,7 +42,6 @@ func (s *Server) authenticate(ctx context.Context, request *http.Request, header
 	if authenticator == nil {
 		return ctx, nil
 	}
-	username, password, valid := badhttp.ParseBasicAuth(request.Header.Get(headerName))
 	if !valid {
 		return nil, E.New("authentication failed: missing or malformed ", headerName)
 	}

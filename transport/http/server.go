@@ -40,6 +40,7 @@ type Handler interface {
 type ServerOptions struct {
 	Authenticator     *auth.Authenticator
 	LoadAuthenticator func() *auth.Authenticator
+	UserContext       func(context.Context, string) context.Context
 	Logger            logger.ContextLogger
 	HTTP1             bool
 	HTTP2             bool
@@ -54,6 +55,7 @@ type ServerOptions struct {
 type Server struct {
 	authenticator      *auth.Authenticator
 	loadAuthenticator  func() *auth.Authenticator
+	userContext        func(context.Context, string) context.Context
 	snapshotRouteRules func() func() bool
 	logger             logger.ContextLogger
 	http1              bool
@@ -66,6 +68,7 @@ func NewServer(options ServerOptions) *Server {
 	server := &Server{
 		authenticator:      options.Authenticator,
 		loadAuthenticator:  options.LoadAuthenticator,
+		userContext:        options.UserContext,
 		snapshotRouteRules: options.SnapshotRouteRules,
 		logger:             options.Logger,
 		http1:              options.HTTP1,

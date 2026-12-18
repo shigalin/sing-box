@@ -54,10 +54,18 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if !serveHTTP1 && !serveHTTP2 && options.SetSystemProxy {
 		return nil, E.New("set_system_proxy requires HTTP/1 or HTTP/2")
 	}
+	var userContext func(context.Context, string) context.Context
+	var connections adapter.ConnectionRouterEx
+	if users, ok := router.(userRouter); ok {
+		connections = users.HTTPConnectionRouter(logger)
+		userContext = users.HTTPUserContext
+	} else {
+		connections = uot.NewRouter(router, logger)
+	}
 	inbound := &Inbound{
 		Adapter:     inbound.NewAdapter(C.TypeHTTP, tag),
 		ctx:         ctx,
-		router:      uot.NewRouter(router, logger),
+		router:      connections,
 		logger:      logger,
 		http3:       serveHTTP3,
 		quicOptions: options.HTTP3Options,
@@ -65,6 +73,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	inbound.authenticator.Store(auth.NewAuthenticator(options.Users))
 	inbound.server = http.NewServer(http.ServerOptions{
 		LoadAuthenticator:  inbound.authenticator.Load,
+		UserContext:        userContext,
 		SnapshotRouteRules: adapter.RouteRulesSnapshot(router),
 		Logger:             logger,
 		HTTP1:              serveHTTP1,
