@@ -32,6 +32,13 @@ type UpdatableShadowsocksInbound interface {
 	UpdateUsersByOptions(users []option.ShadowsocksUser) error
 }
 
+// HTTPUserRouter tracks streams from authentication through dispatch, including
+// the blocking UoT header read. Install the decoder inside its tracking layer.
+type HTTPUserRouter interface {
+	HTTPConnectionRouter(log.ContextLogger) ConnectionRouterEx
+	HTTPUserContext(context.Context, string) context.Context
+}
+
 type TCPInjectableInbound interface {
 	Inbound
 	ConnectionHandler
