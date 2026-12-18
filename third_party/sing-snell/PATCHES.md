@@ -1,4 +1,4 @@
-Source: github.com/sagernet/sing-snell v0.0.0-20260904135315-bc5a12ac736f.
+Source: github.com/sagernet/sing-snell v0.0.0-20261125120456-6dfe590430a8.
 
 snellv5/server.go and snellv6/server.go guard the MultiService user map with a lock: UpdateUsers replaces the map under it and authentication reads under it, so users can be updated while connections are served. UpdateUsers also accepts an empty list, which rejects every user, as the other updatable inbounds do. Remove this copy and both root/test replacements when upstream provides equivalent synchronization.
 
@@ -26,10 +26,10 @@ preserves valid datagrams and rejects oversized datagrams before a truncated
 prefix can be forwarded. Record writers preflight their input before changing
 cipher state. The v5/v6 server batch writers filter invalid responses before
 passing the remaining datagrams to the record writers. snellv4/record.go,
-snellv5/record.go and snellv6/record.go match upstream 04667b0, and
+snellv5/record.go and snellv6/record.go match upstream 6dfe590, and
 snellv6/shaped.go differs from it only by the FrontHeadroom lock and the
 headroom fallback below: the packet record writers drop only the oversized
-datagrams of a batch, send the rest and report EMSGSIZE.
+datagrams of a batch, send the rest and report N.ErrPacketTooBig.
 
 snellv6/shaped.go also incorporates the unmerged upstream PR #5 (f2a0337): a
 shaped record whose input buffer lacks the required front headroom or AEAD-tag
