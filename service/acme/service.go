@@ -208,7 +208,7 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		config = certmagic.New(cache, *config)
 		s.config = config
 	case adapter.StartStateStart:
-		return s.config.ManageAsync(s.ctx, s.domain)
+		return s.config.ManageAsync(scope.Context(), s.domain)
 	}
 	return nil
 }

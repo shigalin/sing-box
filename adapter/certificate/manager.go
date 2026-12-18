@@ -15,6 +15,8 @@ var _ adapter.CertificateProviderManager = (*Manager)(nil)
 type Manager struct {
 	registry      adapter.CertificateProviderRegistry
 	access        sync.Mutex
+	scope         *adapter.Scope
+	stage         adapter.StartStage
 	providers     []adapter.CertificateProviderService
 	providerByTag map[string]adapter.CertificateProviderService
 }
@@ -28,8 +30,13 @@ func NewManager(registry adapter.CertificateProviderRegistry) *Manager {
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	m.access.Lock()
+	m.scope, m.stage = scope, stage
 	providers := m.providers
 	m.access.Unlock()
+	return startProviders(scope, providers, stage)
+}
+
+func startProviders(scope *adapter.Scope, providers []adapter.CertificateProviderService, stage adapter.StartStage) error {
 	for _, provider := range providers {
 		name := "certificate-provider/" + provider.Type()
 		if provider.Tag() != "" {
@@ -83,6 +90,11 @@ func (m *Manager) Resolve(ctx context.Context, logger log.ContextLogger, options
 	provider, err := m.registry.Create(ctx, logger, "", options.Type, options.Options)
 	if err != nil {
 		return nil, E.Cause(err, "create inline certificate provider")
+	}
+	if owner, ok := ctx.Value(inboundKey{}).(*InboundProviders); ok {
+		owner.manager = m
+		owner.providers = append(owner.providers, provider)
+		return provider, nil
 	}
 	m.access.Lock()
 	m.providers = append(m.providers, provider)
