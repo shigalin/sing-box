@@ -3,15 +3,18 @@ package v2raygrpclite
 import (
 	std_bufio "bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/baderror"
 	"github.com/sagernet/sing/common/buf"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/varbin"
 )
@@ -25,6 +28,10 @@ type GunConn struct {
 	reader        *std_bufio.Reader
 	writer        io.Writer
 	flusher       http.Flusher
+	controller    *http.ResponseController
+	writeAccess   sync.Mutex
+	writing       bool
+	serverClosed  bool
 	readRemaining uint64
 }
 
@@ -35,6 +42,12 @@ func newGunConn(reader io.ReadCloser, writer io.Writer, flusher http.Flusher) *G
 		writer:    writer,
 		flusher:   flusher,
 	}
+}
+
+func newServerGunConn(reader io.ReadCloser, writer http.ResponseWriter) *GunConn {
+	conn := newGunConn(reader, writer, writer.(http.Flusher))
+	conn.controller = http.NewResponseController(writer)
+	return conn
 }
 
 func (c *GunConn) Read(b []byte) (n int, err error) {
@@ -70,6 +83,32 @@ func (c *GunConn) read(b []byte) (n int, err error) {
 	return
 }
 
+func (c *GunConn) writeFramed(data []byte) error {
+	if c.controller != nil {
+		c.writeAccess.Lock()
+		if c.serverClosed {
+			c.writeAccess.Unlock()
+			return net.ErrClosed
+		}
+		c.writing = true
+		c.writeAccess.Unlock()
+	}
+	_, err := c.writer.Write(data)
+	if err == nil && c.flusher != nil {
+		c.flusher.Flush()
+	}
+	if c.controller != nil {
+		c.writeAccess.Lock()
+		c.writing = false
+		closed := c.serverClosed
+		c.writeAccess.Unlock()
+		if err != nil && closed {
+			return net.ErrClosed
+		}
+	}
+	return baderror.WrapH2(err)
+}
+
 func (c *GunConn) Write(b []byte) (n int, err error) {
 	varLen := varbin.UvarintLen(uint64(len(b)))
 	buffer := buf.NewSize(6 + varLen + len(b))
@@ -80,12 +119,8 @@ func (c *GunConn) Write(b []byte) (n int, err error) {
 	header[5] = 0x0A
 	binary.PutUvarint(header[6:], uint64(len(b)))
 	common.Must1(buffer.Write(b))
-	_, err = c.writer.Write(buffer.Bytes())
-	if err != nil {
-		return 0, baderror.WrapH2(err)
-	}
-	if c.flusher != nil {
-		c.flusher.Flush()
+	if err = c.writeFramed(buffer.Bytes()); err != nil {
+		return 0, err
 	}
 	return len(b), nil
 }
@@ -99,14 +134,7 @@ func (c *GunConn) WriteBuffer(buffer *buf.Buffer) error {
 	binary.BigEndian.PutUint32(header[1:5], uint32(1+varLen+dataLen))
 	header[5] = 0x0A
 	binary.PutUvarint(header[6:], uint64(dataLen))
-	err := common.Error(c.writer.Write(buffer.Bytes()))
-	if err != nil {
-		return baderror.WrapH2(err)
-	}
-	if c.flusher != nil {
-		c.flusher.Flush()
-	}
-	return nil
+	return c.writeFramed(buffer.Bytes())
 }
 
 func (c *GunConn) FrontHeadroom() int {
@@ -114,7 +142,19 @@ func (c *GunConn) FrontHeadroom() int {
 }
 
 func (c *GunConn) Close() error {
-	return c.rawReader.Close()
+	var err error
+	if c.controller != nil {
+		c.writeAccess.Lock()
+		c.serverClosed = true
+		writing := c.writing
+		c.writeAccess.Unlock()
+		if writing {
+			if deadlineErr := c.controller.SetWriteDeadline(time.Now()); deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
+				err = deadlineErr
+			}
+		}
+	}
+	return E.Errors(err, c.rawReader.Close())
 }
 
 func (c *GunConn) LocalAddr() net.Addr {
