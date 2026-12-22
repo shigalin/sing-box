@@ -21,8 +21,8 @@ require (
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261130040933-46f0d2cda3d6
 	github.com/sagernet/sing-snell v0.0.0-20261222102955-6be4ed9421fb
 	github.com/sagernet/sing-sstp v0.0.0-20261221022145-6364445b0f84
-	github.com/sagernet/sing-tailscale v0.0.0-20261221114422-954b5af0b769
-	github.com/sagernet/sing-tun v0.9.7-0.20261221070108-ebc7b80c02a7
+	github.com/sagernet/sing-tailscale v0.0.0-20261222081628-062206fc4668
+	github.com/sagernet/sing-tun v0.9.7-0.20261222081548-f52e7506fe1f
 	github.com/spyzhov/ajson v0.9.4
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/goleak v1.3.0
@@ -153,7 +153,7 @@ require (
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db // indirect
 	github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739 // indirect
 	github.com/sagernet/sing-vmess v0.2.9-0.20261221041236-5114bdb3fcd9 // indirect
-	github.com/sagernet/sing-wireguard v0.0.0-20261221114002-7d1ce2770f64 // indirect
+	github.com/sagernet/sing-wireguard v0.0.0-20261222081551-31c33b456d95 // indirect
 	github.com/sagernet/smux v1.5.50-sing-box-mod.1 // indirect
 	github.com/sagernet/ws v0.0.0-20231204124109-acfe8907c854 // indirect
 	github.com/smallstep/pkcs7 v0.1.1 // indirect
