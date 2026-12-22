@@ -1,4 +1,4 @@
-Source: github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496.
+Source: github.com/sagernet/sing-snell v0.0.0-20261221041426-c84923fb9d52.
 
 snellv5/server.go and snellv6/server.go guard the MultiService user map with a lock: UpdateUsers replaces the map under it and authentication reads under it, so users can be updated while connections are served. UpdateUsers also accepts an empty list, which rejects every user, as the other updatable inbounds do. Remove this copy and both root/test replacements when upstream provides equivalent synchronization.
 
@@ -26,7 +26,7 @@ preserves valid datagrams and rejects oversized datagrams before a truncated
 prefix can be forwarded. Record writers preflight their input before changing
 cipher state. The v5/v6 server batch writers filter invalid responses before
 passing the remaining datagrams to the record writers. snellv4/record.go,
-snellv5/record.go and snellv6/record.go match upstream 408285b, and
+snellv5/record.go and snellv6/record.go match upstream c84923f, and
 snellv6/shaped.go differs from it only by the FrontHeadroom lock and the
 headroom fallback below: the packet record writers drop only the oversized
 datagrams of a batch, send the rest and report N.ErrPacketTooBig.
@@ -67,8 +67,7 @@ The v4/v6 client paths also incorporate the matching upstream fixes:
 35f4c8b distinguishes transport EOF from a protocol zero chunk, including v4
 record payload/padding truncation; ff8534e and 543d2cb probe idle pooled sockets
 and select ready sessions in LIFO order. The idle wrapper also preserves a
-pending probe across empty reads and finishes the old watch's state transition
-before handing its byte to the next logical connection. The reuse writer
+pending probe across empty reads. The reuse writer
 synchronization, write-after-CloseWrite rejection, sticky read EOF and deadline
 reset fixes from 5f17be4, 7077fca, 4c925cc and 52e3444 are retained alongside
 the local MTU changes. The v4 empty Write fix from 72a9d48 makes empty writes
@@ -90,8 +89,7 @@ Local follow-up regressions cover data returned together with transport EOF,
 server metadata reads concurrent with response initialization, and request read
 failures after the response has half-closed. The server rejects failed request
 streams instead of draining them, while healthy upload drains still permit the
-next request. Client read completion and Close share a lock for the pool handoff,
-without holding it during transport reads. Non-reusable connection writer
+next request. Non-reusable connection writer
 publication and shaped-writer headroom reads are synchronized as well.
 Client Close interrupts only pending writes, so metadata reads that briefly
 hold the writer lock no longer prevent reuse. Deadlines set on a closed
@@ -105,9 +103,16 @@ vectorised writes, CloseWrite and handshake error replies cannot start network
 I/O on the old logical connection. Regressions cover metadata contention,
 blocked data/EOF writes and writes after the transport is reusable.
 
-Upstream 408285b provides sticky logical EOF, but removed transport EOF
-tracking from its v5/v6 reuse paths. This fork keeps transport EOF separate
+Read state, close notification and the idle watch follow upstream c84923f.
+Close no longer waits for a pending read or lets it finish draining: a read
+still in progress ends the tunnel, on the client and the server, so a peer that
+never ends its request cannot hold the connection. This replaces the fork's own
+read handoff. snellv5/reuse_notify_test.go and snellv6/reuse_notify_test.go
+cover the server side.
+
+Upstream c84923f does not track transport EOF in its v5/v6 server reuse paths.
+This fork keeps transport EOF separate
 from a logical zero chunk. A truncated or failed request still closes the
 transport, and a healthy request can complete its write and drain before the
-next logical request. The existing v5/v6 reuse boundary tests cover both
-outcomes.
+next logical request. The v5/v6 reuse boundary tests cover both
+outcomes. NotifyClose reads the rest of a request through the same check.

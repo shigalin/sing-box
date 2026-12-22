@@ -197,7 +197,6 @@ type reuseConn struct {
 	destination M.Socksaddr
 
 	access           sync.Mutex
-	readAccess       sync.Mutex
 	deadlineAccess   sync.Mutex
 	writer           *writer
 	writeClosed      bool
@@ -207,9 +206,8 @@ type reuseConn struct {
 	replyRead        atomic.Bool
 	readWaitOptions  N.ReadWaitOptions
 	closed           atomic.Bool
-	readActionCount  atomic.Int32
 	writeActionCount atomic.Int32
-	readClosed       atomic.Bool
+	readState        reuse.ReadState
 }
 
 func (c *reuseConn) readResponse() error {
@@ -235,107 +233,33 @@ func (c *reuseConn) readResponse() error {
 	return nil
 }
 
-// unlockRead releases readAccess around a transport read so Close can decide
-// between reuse and drain while the read is blocked.
-func (c *reuseConn) unlockRead(read func()) {
-	c.readAccess.Unlock()
-	defer c.readAccess.Lock()
-	read()
-}
-
 func (c *reuseConn) Read(p []byte) (int, error) {
-	c.readAccess.Lock()
-	defer c.readAccess.Unlock()
-	if c.closed.Load() {
-		return 0, net.ErrClosed
-	}
-	if c.readClosed.Load() {
-		return 0, io.EOF
-	}
-	c.readActionCount.Add(1)
-	defer c.readActionCount.Add(-1)
-	if c.closed.Load() {
-		return 0, net.ErrClosed
-	}
-	var err error
-	c.unlockRead(func() { err = c.readResponse() })
-	if err != nil {
+	if err := c.readState.Begin(); err != nil {
 		return 0, err
 	}
-	var discarded int
-	for {
-		var n int
-		c.unlockRead(func() { n, err = c.session.reader.Read(p) })
-		if c.closed.Load() {
-			discarded += n
-			if errors.Is(err, io.EOF) {
-				c.readClosed.Store(true)
-				c.session.transport.Ready(&c.session.state, reuse.StateWaiting)
-				return 0, err
-			}
-			if err != nil {
-				c.session.Close()
-				return 0, err
-			}
-			if discarded >= reuse.WaitingDiscardLimit {
-				c.session.Close()
-				return 0, E.New("snell: read too much data after client EOF")
-			}
-			continue
-		}
-		if errors.Is(err, io.EOF) {
-			c.readClosed.Store(true)
-		}
-		return n, err
+	var n int
+	err := c.readResponse()
+	if err == nil {
+		n, err = c.session.reader.Read(p)
 	}
+	c.readState.End(err)
+	return n, err
 }
 
 func (c *reuseConn) ReadBuffer(buffer *buf.Buffer) error {
-	c.readAccess.Lock()
-	defer c.readAccess.Unlock()
-	if c.closed.Load() {
-		return net.ErrClosed
-	}
-	if c.readClosed.Load() {
-		return io.EOF
-	}
-	c.readActionCount.Add(1)
-	defer c.readActionCount.Add(-1)
-	if c.closed.Load() {
-		return net.ErrClosed
-	}
-	var err error
-	c.unlockRead(func() { err = c.readResponse() })
-	if err != nil {
+	if err := c.readState.Begin(); err != nil {
 		return err
 	}
-	var discarded int
-	for {
-		bufferLen := buffer.Len()
-		c.unlockRead(func() { err = c.session.reader.ReadBuffer(buffer) })
-		if c.closed.Load() {
-			discarded += buffer.Len() - bufferLen
-			buffer.Truncate(bufferLen)
-			if errors.Is(err, io.EOF) {
-				c.readClosed.Store(true)
-				c.session.transport.Ready(&c.session.state, reuse.StateWaiting)
-				return err
-			}
-			if err != nil {
-				c.session.Close()
-				return err
-			}
-			if discarded >= reuse.WaitingDiscardLimit {
-				c.session.Close()
-				return E.New("snell: read too much data after client EOF")
-			}
-			continue
-		}
-		if errors.Is(err, io.EOF) {
-			c.readClosed.Store(true)
-		}
-		return err
+	err := c.readResponse()
+	if err == nil {
+		err = c.session.reader.ReadBuffer(buffer)
 	}
+	c.readState.End(err)
+	return err
+}
+
+func (c *reuseConn) NotifyClose(callback func()) {
+	c.readState.NotifyClose(c.session.transport, c.session.reader, callback)
 }
 
 func (c *reuseConn) writeRequest(payload []byte) error {
@@ -492,7 +416,7 @@ func (c *reuseConn) closeWriteLocked() error {
 func (c *reuseConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		if !c.replyRead.Load() {
+		if !c.readState.Finish() || !c.replyRead.Load() {
 			c.session.Release(false)
 			return
 		}
@@ -516,29 +440,12 @@ func (c *reuseConn) Close() error {
 			c.session.Release(false)
 			return
 		}
-		// Serialize reader completion with the decision to reuse or drain.
-		c.readAccess.Lock()
-		defer c.readAccess.Unlock()
-		if c.readClosed.Load() {
+		if c.readState.EOF {
 			c.session.Release(true)
 			return
 		}
 		if c.session.closeIdle() {
 			c.session.Close()
-			return
-		}
-		// Surge 6.7.0 (11520): SNConnectorV4::readServerEOFIfNotInReadState: starts waiting-state EOF
-		// reads when _socketReadActionCounter is 0.
-		if c.readActionCount.Load() > 0 {
-			if !c.session.state.CompareAndSwap(uint32(reuse.StateActive), uint32(reuse.StateWaiting)) {
-				if reuse.State(c.session.state.Load()) != reuse.StateClosed {
-					c.session.Close()
-				}
-				return
-			}
-			if !c.session.client.pool.MoveToPool(c.session, reuse.StateWaiting, false) {
-				return
-			}
 			return
 		}
 		c.session.startDrain()
@@ -592,53 +499,16 @@ func (w *reuseReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needC
 }
 
 func (w *reuseReadWaiter) WaitReadBuffer() (*buf.Buffer, error) {
-	w.conn.readAccess.Lock()
-	defer w.conn.readAccess.Unlock()
-	if w.conn.closed.Load() {
-		return nil, net.ErrClosed
-	}
-	if w.conn.readClosed.Load() {
-		return nil, io.EOF
-	}
-	w.conn.readActionCount.Add(1)
-	defer w.conn.readActionCount.Add(-1)
-	if w.conn.closed.Load() {
-		return nil, net.ErrClosed
-	}
-	var err error
-	w.conn.unlockRead(func() { err = w.conn.readResponse() })
-	if err != nil {
+	if err := w.conn.readState.Begin(); err != nil {
 		return nil, err
 	}
-	var discarded int
-	for {
-		var buffer *buf.Buffer
-		w.conn.unlockRead(func() { buffer, err = w.conn.session.reader.WaitReadBuffer() })
-		if w.conn.closed.Load() {
-			if buffer != nil {
-				discarded += buffer.Len()
-				buffer.Release()
-			}
-			if errors.Is(err, io.EOF) {
-				w.conn.readClosed.Store(true)
-				w.conn.session.transport.Ready(&w.conn.session.state, reuse.StateWaiting)
-				return nil, err
-			}
-			if err != nil {
-				w.conn.session.Close()
-				return nil, err
-			}
-			if discarded >= reuse.WaitingDiscardLimit {
-				w.conn.session.Close()
-				return nil, E.New("snell: read too much data after client EOF")
-			}
-			continue
-		}
-		if errors.Is(err, io.EOF) {
-			w.conn.readClosed.Store(true)
-		}
-		return buffer, err
+	var buffer *buf.Buffer
+	err := w.conn.readResponse()
+	if err == nil {
+		buffer, err = w.conn.session.reader.WaitReadBuffer()
 	}
+	w.conn.readState.End(err)
+	return buffer, err
 }
 
 func (c *reuseConn) FrontHeadroom() int {

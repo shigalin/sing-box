@@ -26,7 +26,7 @@ const (
 )
 
 type serverReuseSession[U comparable] struct {
-	net.Conn
+	*reuse.Conn
 	service      *Service
 	multiService *MultiService[U]
 	transport    *eof.TrackingReader
@@ -114,7 +114,7 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 		if serverConn.aborted.Load() {
 			return nil
 		}
-		if !serverConn.readClosed.Load() {
+		if !serverConn.readState.EOF {
 			// snell-server v5.0.1: after writing the EOF packet, FUN_0013f630 keeps
 			// consuming client records (forwarding them into the still writable
 			// outgoing socket) until the zero chunk reaches FUN_0013f500 ->
@@ -170,8 +170,7 @@ type serverReuseConn[U comparable] struct {
 	closeWriteErr    error
 	closeOnce        sync.Once
 	closeErr         error
-	readClosed       atomic.Bool
-	readFailed       atomic.Bool
+	readState        reuse.ReadState
 	aborted          atomic.Bool
 	replyWritten     bool
 	writeClosed      bool
@@ -304,34 +303,49 @@ func (c *serverReuseConn[U]) writeErrorResponse(code byte, messageText string) e
 }
 
 func (c *serverReuseConn[U]) Read(p []byte) (int, error) {
-	if c.readClosed.Load() {
-		return 0, io.EOF
+	if err := c.readState.Begin(); err != nil {
+		return 0, err
 	}
 	n, err := c.session.reader.Read(p)
-	return n, c.readError(err)
+	err = c.readError(err)
+	c.readState.End(err)
+	return n, err
 }
 
 func (c *serverReuseConn[U]) ReadBuffer(buffer *buf.Buffer) error {
-	if c.readClosed.Load() {
-		return io.EOF
+	if err := c.readState.Begin(); err != nil {
+		return err
 	}
-	return c.readError(c.session.reader.ReadBuffer(buffer))
+	err := c.session.reader.ReadBuffer(buffer)
+	err = c.readError(err)
+	c.readState.End(err)
+	return err
 }
 
 func (c *serverReuseConn[U]) readError(err error) error {
-	if err == nil {
-		return nil
+	if err != nil && c.session.transport.Reached() {
+		return eof.Unexpected(err)
 	}
-	if !errors.Is(err, io.EOF) {
-		c.readFailed.Store(true)
-		return err
-	}
-	if c.session.transport.Reached() {
-		c.readFailed.Store(true)
-		return io.ErrUnexpectedEOF
-	}
-	c.readClosed.Store(true)
 	return err
+}
+
+func (c *serverReuseConn[U]) NotifyClose(callback func()) {
+	c.readState.NotifyClose(c.session.Conn, requestReader{c.session.reader, c.session.transport}, callback)
+}
+
+// requestReader keeps a truncated request from passing for a finished one
+// while ReadState discards the rest of the request.
+type requestReader struct {
+	reuse.RecordReader
+	transport *eof.TrackingReader
+}
+
+func (r requestReader) NextRecord() (*buf.Buffer, error) {
+	record, err := r.RecordReader.NextRecord()
+	if err != nil && r.transport.Reached() {
+		err = eof.Unexpected(err)
+	}
+	return record, err
 }
 
 func (c *serverReuseConn[U]) Write(p []byte) (int, error) {
@@ -460,9 +474,9 @@ func (c *serverReuseConn[U]) HandshakeFailure(err error) error {
 func (c *serverReuseConn[U]) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		// A failed request stream cannot be drained or reused, even if the
-		// response direction already sent its zero chunk.
-		if c.readFailed.Load() || c.session.transport.Reached() {
+		// A request stream that failed or is still being read cannot be drained
+		// or reused, even if the response direction already sent its zero chunk.
+		if !c.readState.Finish() || c.session.transport.Reached() {
 			c.aborted.Store(true)
 			c.closeErr = c.session.Conn.Close()
 			return
@@ -518,11 +532,13 @@ func (c *serverReuseConn[U]) InitializeReadWaiter(options N.ReadWaitOptions) (ne
 }
 
 func (c *serverReuseConn[U]) WaitReadBuffer() (*buf.Buffer, error) {
-	if c.readClosed.Load() {
-		return nil, io.EOF
+	if err := c.readState.Begin(); err != nil {
+		return nil, err
 	}
 	buffer, err := c.session.reader.WaitReadBuffer()
-	return buffer, c.readError(err)
+	err = c.readError(err)
+	c.readState.End(err)
+	return buffer, err
 }
 
 func (c *serverReuseConn[U]) FrontHeadroom() int {
