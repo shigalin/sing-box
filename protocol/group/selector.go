@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -45,25 +44,24 @@ type Selector struct {
 }
 
 func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
+	tags, err := bindMembers(ctx, options.Outbounds)
+	if err != nil {
+		return nil, err
+	}
 	outbound := &Selector{
-		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, nil, options.Outbounds),
+		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, nil, tags),
 		ctx:                          ctx,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
 		logger:                       logger,
-		tags:                         options.Outbounds,
-		defaultTag:                   options.Default,
+		tags:                         tags,
 		outbounds:                    make(map[string]adapter.Outbound),
 		history:                      service.PtrFromContext[urltest.HistoryStorage](ctx),
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: options.InterruptExistConnections,
 	}
-	if len(outbound.tags) == 0 {
-		return nil, E.New("missing tags")
-	}
-	for i, tag := range outbound.tags {
-		if slices.Contains(outbound.tags[:i], tag) {
-			return nil, E.New("duplicate tag: ", tag)
-		}
+	err = adapter.BindOutboundReference(ctx, options.Default, &outbound.defaultTag)
+	if err != nil {
+		return nil, E.Cause(err, "default")
 	}
 	return outbound, nil
 }
@@ -127,12 +125,12 @@ func (s *Selector) AttachConnection(closer io.Closer) func() {
 	return s.interruptGroup.Add(closer, true)
 }
 
-func (s *Selector) References() []string {
+func (s *Selector) References() ([]string, []string) {
 	selected := s.selected.Load()
 	if selected == nil {
-		return s.tags[:1]
+		return s.tags[:1], nil
 	}
-	return []string{selected.Tag()}
+	return []string{selected.Tag()}, nil
 }
 
 func (s *Selector) SelectOutbound(tag string) bool {

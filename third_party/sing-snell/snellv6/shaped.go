@@ -9,6 +9,7 @@ import (
 
 	snell "github.com/sagernet/sing-snell"
 	"github.com/sagernet/sing-snell/internal/eof"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -278,23 +279,34 @@ func (w *vectorisedShapedWriter) WriteVectorised(buffers []*buf.Buffer) error {
 			buffer.Release()
 			continue
 		}
-		for data := buffer.Bytes(); len(data) > 0; {
-			payloadLimit := recordWriter.payloadLimitFor(time.Now())
+		payloadLimit := recordWriter.payloadLimitFor(time.Now())
+		if dataLen <= payloadLimit {
+			record := recordWriter.makeBufferRecord(buffer)
+			if record != buffer {
+				buffer.Release()
+			}
+			records = append(records, record)
+			continue
+		}
+		frontHeadroom := recordWriter.frontHeadroomLocked() + N.CalculateFrontHeadroom(recordWriter.upstream)
+		rearHeadroom := N.CalculateRearHeadroom(recordWriter)
+		for data := buffer.Bytes(); ; {
 			recordLen := min(len(data), payloadLimit)
-			if len(data) == dataLen && dataLen <= payloadLimit {
-				record := recordWriter.makeBufferRecord(buffer)
-				if record == buffer {
-					buffer = nil
-				}
-				records = append(records, record)
+			chunk := buf.NewSize(frontHeadroom + recordLen + rearHeadroom)
+			chunk.Resize(frontHeadroom, 0)
+			common.Must1(chunk.Write(data[:recordLen]))
+			record := recordWriter.makeBufferRecord(chunk)
+			if record != chunk {
+				chunk.Release()
+			}
+			records = append(records, record)
+			data = data[recordLen:]
+			if len(data) == 0 {
 				break
 			}
-			records = append(records, recordWriter.makeSliceRecord(data[:recordLen]))
-			data = data[recordLen:]
+			payloadLimit = recordWriter.payloadLimitFor(time.Now())
 		}
-		if buffer != nil {
-			buffer.Release()
-		}
+		buffer.Release()
 	}
 	if len(records) == 0 {
 		return nil
@@ -358,6 +370,10 @@ var _ N.VectorisedWriter = (*packetVectorisedShapedWriter)(nil)
 func (w *shapedWriter) FrontHeadroom() int {
 	w.access.Lock()
 	defer w.access.Unlock()
+	return w.frontHeadroomLocked()
+}
+
+func (w *shapedWriter) frontHeadroomLocked() int {
 	headroom := w.profile.recordPrefixMax + snell.HeaderCipherLen + w.profile.padMaxHeadroom
 	if !w.saltSent {
 		headroom += w.profile.saltBlockLen
