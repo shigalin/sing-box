@@ -25,8 +25,8 @@ func NewTransportAdapterWithLocalOptions(transportType string, transportTag stri
 		dependencies = append(dependencies, localOptions.DomainResolver.Server)
 	}
 	var references []string
-	if localOptions.Detour != "" {
-		references = []string{localOptions.Detour}
+	if localOptions.Detour.Tag != "" {
+		references = []string{localOptions.Detour.Tag}
 	}
 	return TransportAdapter{
 		transportType: transportType,
@@ -42,8 +42,8 @@ func NewTransportAdapterWithRemoteOptions(transportType string, transportTag str
 		dependencies = append(dependencies, remoteOptions.DomainResolver.Server)
 	}
 	var references []string
-	if remoteOptions.Detour != "" {
-		references = []string{remoteOptions.Detour}
+	if remoteOptions.Detour.Tag != "" {
+		references = []string{remoteOptions.Detour.Tag}
 	}
 	return TransportAdapter{
 		transportType: transportType,
@@ -65,6 +65,6 @@ func (a *TransportAdapter) Dependencies() []string {
 	return a.dependencies
 }
 
-func (a *TransportAdapter) References() []string {
-	return a.references
+func (a *TransportAdapter) References() ([]string, []string) {
+	return a.references, nil
 }

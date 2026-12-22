@@ -41,6 +41,7 @@ type DNSQueryOptions struct {
 	Timeout                time.Duration
 	ClientSubnet           netip.Prefix
 	RemoveClientSubnet     bool
+	DisableReverseMapping  bool
 }
 
 type RDRCStore interface {
@@ -71,6 +72,12 @@ type DNSTransport interface {
 type DNSTransportWithPreferredDomain interface {
 	DNSTransport
 	PreferredDomain(domain string) bool
+}
+
+type DNSTransportWithConfiguration interface {
+	DNSTransport
+	ServerAddresses() []netip.Addr
+	SearchDomains() []string
 }
 
 type DNSTransportWithEnvironment interface {

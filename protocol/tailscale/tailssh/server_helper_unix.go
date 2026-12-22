@@ -1,4 +1,4 @@
-//go:build with_gvisor && !windows
+//go:build with_tailscale && !windows
 
 package tailssh
 
@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 
 	gliderssh "github.com/sagernet/gliderssh"
@@ -51,28 +52,40 @@ func userSocketDirectories(localUser *adapter.PlatformUser) []string {
 	return gliderssh.UserSocketDirectories(localUser.HomeDir, strconv.Itoa(localUser.Uid))
 }
 
+type agentListener struct {
+	net.Listener
+}
+
+func (l *agentListener) Close() error {
+	err := l.Listener.Close()
+	agentDir := filepath.Dir(l.Addr().String())
+	if filepath.Dir(agentDir) == filepath.Clean(os.TempDir()) && strings.HasPrefix(filepath.Base(agentDir), "auth-agent") {
+		os.RemoveAll(agentDir)
+	}
+	return err
+}
+
 func newAgentListener(localUser *adapter.PlatformUser) (net.Listener, error) {
-	listener, err := gliderssh.NewAgentListener()
+	gliderListener, err := gliderssh.NewAgentListener()
 	if err != nil {
 		return nil, err
 	}
+	listener := &agentListener{Listener: gliderListener}
 	socketPath := listener.Addr().String()
 	if localUser.Uid < 0 || localUser.Uid == os.Getuid() {
 		return listener, nil
-	}
-	err = os.Chown(socketPath, localUser.Uid, localUser.Gid)
-	if err != nil {
-		listener.Close()
-		return nil, err
 	}
 	err = os.Chmod(socketPath, 0o600)
 	if err != nil {
 		listener.Close()
 		return nil, err
 	}
-	// Make the MkdirTemp parent traversable so the dropped-privilege child can
-	// reach the socket.
-	err = os.Chmod(filepath.Dir(socketPath), 0o755)
+	err = os.Chown(socketPath, localUser.Uid, localUser.Gid)
+	if err != nil {
+		listener.Close()
+		return nil, err
+	}
+	err = os.Chown(filepath.Dir(socketPath), localUser.Uid, localUser.Gid)
 	if err != nil {
 		listener.Close()
 		return nil, err
@@ -80,12 +93,23 @@ func newAgentListener(localUser *adapter.PlatformUser) (net.Listener, error) {
 	return listener, nil
 }
 
+func chownUserSocket(listener net.Listener, localUser *adapter.PlatformUser) error {
+	if localUser.Uid < 0 || localUser.Uid == os.Getuid() {
+		return nil
+	}
+	return os.Lchown(listener.Addr().String(), localUser.Uid, localUser.Gid)
+}
+
+func privilegedPortRestricted(account systemUser) bool {
+	return !account.IsRoot()
+}
+
 func platformEnvironment(_ *adapter.PlatformUser) []string {
 	return nil
 }
 
 func sftpCommand(sftpPath, _ string) string {
-	return sftpPath + " 2>/dev/null"
+	return sftpPath
 }
 
 func sshSignalToSyscall(sig gliderssh.Signal) int {
