@@ -11,6 +11,7 @@ import (
 
 	snell "github.com/sagernet/sing-snell"
 	"github.com/sagernet/sing-snell/internal/eof"
+	"github.com/sagernet/sing-snell/internal/reuse"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
@@ -287,7 +288,8 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, source M.Soc
 	if err != nil {
 		return err
 	}
-	transport := &eof.TrackingReader{Reader: conn}
+	tunnel := &reuse.Conn{Conn: conn}
+	transport := &eof.TrackingReader{Reader: tunnel}
 	r := newReader(transport, aead, make([]byte, snell.NonceLen))
 	record, err := r.ReadRecord()
 	if err != nil {
@@ -317,7 +319,7 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, source M.Soc
 		s.handler.NewConnectionEx(ctx, serverConn, source, request.Destination, onClose)
 		return nil
 	case snell.CommandConnectV2:
-		reuseSession := &serverReuseSession[struct{}]{Conn: conn, service: s, transport: transport, reader: r}
+		reuseSession := &serverReuseSession[struct{}]{Conn: tunnel, service: s, transport: transport, reader: r}
 		return reuseSession.Serve(ctx, source, onClose, record, request)
 	case snell.CommandUDP:
 		record.Release()
@@ -361,7 +363,8 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, sour
 	if err != nil {
 		return err
 	}
-	transport := &eof.TrackingReader{Reader: conn}
+	tunnel := &reuse.Conn{Conn: conn}
+	transport := &eof.TrackingReader{Reader: tunnel}
 	r := newReader(transport, aead, make([]byte, snell.NonceLen))
 	record, err := r.ReadRecord()
 	if err != nil {
@@ -395,7 +398,7 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, sour
 		s.handler.NewConnectionEx(requestCtx, serverConn, source, request.Destination, onClose)
 		return nil
 	case snell.CommandConnectV2:
-		reuseSession := &serverReuseSession[U]{Conn: conn, service: s.Service, multiService: s, transport: transport, reader: r}
+		reuseSession := &serverReuseSession[U]{Conn: tunnel, service: s.Service, multiService: s, transport: transport, reader: r}
 		return reuseSession.Serve(ctx, source, onClose, record, request)
 	case snell.CommandUDP:
 		requestCtx, err := s.authenticate(ctx, request)

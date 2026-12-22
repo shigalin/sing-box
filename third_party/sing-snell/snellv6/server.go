@@ -153,7 +153,8 @@ func (s *Service) readRequest(record *buf.Buffer) (snell.Request, error) {
 }
 
 func (s *Service) newConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
-	transport := &eof.TrackingReader{Reader: conn}
+	tunnel := &reuse.Conn{Conn: conn}
+	transport := &eof.TrackingReader{Reader: tunnel}
 	reader, record, err := readFirstRecord(transport, s.mode, s.psk, s.profile, N.ReadWaitOptions{})
 	if err != nil {
 		return E.Cause(err, "read request")
@@ -176,7 +177,7 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, source M.Soc
 		s.handler.NewConnectionEx(ctx, serverConn, source, request.Destination, onClose)
 		return nil
 	case snell.CommandConnectV2:
-		reuseSession := &serverReuseSession[struct{}]{Conn: conn, service: s, transport: transport, reader: reader}
+		reuseSession := &serverReuseSession[struct{}]{Conn: tunnel, service: s, transport: transport, reader: reader}
 		return reuseSession.Serve(ctx, source, onClose, record, request)
 	case snell.CommandUDP:
 		// snell-server v6.0.0b4: FUN_00141bc0 rejects UDP tunnel requests when the
@@ -217,7 +218,8 @@ func (s *Service) newPacketConnection(ctx context.Context, packetConn *serverPac
 }
 
 func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
-	transport := &eof.TrackingReader{Reader: conn}
+	tunnel := &reuse.Conn{Conn: conn}
+	transport := &eof.TrackingReader{Reader: tunnel}
 	reader, record, err := readFirstRecord(transport, s.mode, s.psk, s.profile, N.ReadWaitOptions{})
 	if err != nil {
 		return E.Cause(err, "read request")
@@ -244,7 +246,7 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, sour
 		s.handler.NewConnectionEx(requestCtx, serverConn, source, request.Destination, onClose)
 		return nil
 	case snell.CommandConnectV2:
-		reuseSession := &serverReuseSession[U]{Conn: conn, service: s.Service, multiService: s, transport: transport, reader: reader}
+		reuseSession := &serverReuseSession[U]{Conn: tunnel, service: s.Service, multiService: s, transport: transport, reader: reader}
 		return reuseSession.Serve(ctx, source, onClose, record, request)
 	case snell.CommandUDP:
 		requestCtx, err := s.authenticate(ctx, request)

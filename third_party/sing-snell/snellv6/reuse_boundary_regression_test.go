@@ -35,7 +35,7 @@ func TestServerReuseCloseAfterReadFailure(t *testing.T) {
 		for _, method := range []string{"Read", "ReadBuffer", "WaitReadBuffer"} {
 			t.Run(failure.Error()+"/"+method, func(t *testing.T) {
 				tunnel := &boundaryTunnel{reuseCloseTunnel: reuseCloseTunnel{closed: make(chan struct{})}}
-				conn := &serverReuseConn[struct{}]{Conn: tunnel, session: &serverReuseSession[struct{}]{Conn: tunnel, transport: &eof.TrackingReader{}, reader: failedRecordReader{err: failure}}, replyWritten: true, writeClosed: true, completion: make(chan struct{})}
+				conn := &serverReuseConn[struct{}]{Conn: tunnel, session: &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, transport: &eof.TrackingReader{}, reader: failedRecordReader{err: failure}}, replyWritten: true, writeClosed: true, completion: make(chan struct{})}
 				var err error
 				switch method {
 				case "Read":
@@ -72,7 +72,7 @@ func TestServerReuseConcurrentMetadata(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			service := &Service{psk: []byte("metadata-regression"), profile: NewProfile([]byte("metadata-regression"))}
 			tunnel := &boundaryTunnel{reuseCloseTunnel: reuseCloseTunnel{closed: make(chan struct{})}}
-			conn := &serverReuseConn[struct{}]{Conn: tunnel, session: &serverReuseSession[struct{}]{Conn: tunnel, service: service, transport: &eof.TrackingReader{}}, completion: make(chan struct{})}
+			conn := &serverReuseConn[struct{}]{Conn: tunnel, session: &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, service: service, transport: &eof.TrackingReader{}}, completion: make(chan struct{})}
 			start := make(chan struct{})
 			var workers sync.WaitGroup
 			for i := 0; i < 4; i++ {
@@ -134,7 +134,7 @@ func TestServerReuseFinalZeroChunk(t *testing.T) {
 		if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
 			t.Fatalf("valid final zero chunk: %v", err)
 		}
-		if !conn.readClosed.Load() || tracker.Reached() {
+		if !conn.readState.EOF || tracker.Reached() {
 			t.Fatal("protocol EOF was mistaken for transport truncation")
 		}
 	}
@@ -242,7 +242,7 @@ func TestServerReuseDrainDistinguishesTransportEOF(t *testing.T) {
 			tunnel := &boundaryTunnel{reuseCloseTunnel: reuseCloseTunnel{closed: make(chan struct{})}}
 			tracker := &eof.TrackingReader{Reader: bytes.NewReader(nil)}
 			reader := &drainRecordReader{tracker: tracker, transportEOF: transportEOF}
-			session := &serverReuseSession[struct{}]{Conn: tunnel, service: service, transport: tracker, reader: reader}
+			session := &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, service: service, transport: tracker, reader: reader}
 			err := session.Serve(context.Background(), M.Socksaddr{}, nil, buf.New(), snell.Request{Command: snell.CommandConnectV2})
 			if transportEOF {
 				if !errors.Is(err, io.ErrUnexpectedEOF) || reader.requests != 0 {

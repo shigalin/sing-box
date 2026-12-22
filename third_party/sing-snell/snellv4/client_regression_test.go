@@ -549,8 +549,8 @@ func TestRecordTruncatedPaddingAndBodyAreUnexpectedEOF(t *testing.T) {
 	}
 }
 
-// Block errors.Is exactly after the old implementation's closed check.
-// Close must not lose this EOF while deciding who owns the next read.
+// Block errors.Is while the read result is undecided. Close must not pool the
+// session then: the reader may still be consuming the shared transport.
 type handoffEOF struct {
 	entered, resume chan struct{}
 	once            sync.Once
@@ -571,26 +571,21 @@ func (r handoffReader) Read([]byte) (int, error) { return 0, r.err }
 
 type handoffTransport struct {
 	net.Conn
-	closed      chan struct{}
-	closing     chan struct{}
-	once        sync.Once
-	closingOnce sync.Once
+	closed chan struct{}
+	once   sync.Once
 }
 
-func (c *handoffTransport) Read([]byte) (int, error)      { <-c.closed; return 0, net.ErrClosed }
-func (c *handoffTransport) Close() error                  { c.once.Do(func() { close(c.closed) }); return nil }
-func (*handoffTransport) SetReadDeadline(time.Time) error { return nil }
-func (c *handoffTransport) SetWriteDeadline(time.Time) error {
-	c.closingOnce.Do(func() { close(c.closing) })
-	return nil
-}
+func (c *handoffTransport) Read([]byte) (int, error)       { <-c.closed; return 0, net.ErrClosed }
+func (c *handoffTransport) Close() error                   { c.once.Do(func() { close(c.closed) }); return nil }
+func (*handoffTransport) SetReadDeadline(time.Time) error  { return nil }
+func (*handoffTransport) SetWriteDeadline(time.Time) error { return nil }
 
 func TestReuseEOFConcurrentCloseHandoff(t *testing.T) {
 	for _, method := range []string{"Read", "ReadBuffer", "WaitReadBuffer"} {
 		t.Run(method, func(t *testing.T) {
 			client, _ := NewClient(ClientOptions{PSK: []byte("eof-handoff"), Reuse: true})
 			defer client.Close()
-			transport := &handoffTransport{closed: make(chan struct{}), closing: make(chan struct{})}
+			transport := &handoffTransport{closed: make(chan struct{})}
 			defer transport.Close()
 			session := client.newReuseSession(transport)
 			session.state.Store(uint32(reuse.StateActive))
@@ -637,34 +632,18 @@ func TestReuseEOFConcurrentCloseHandoff(t *testing.T) {
 			waitSignal(gate.entered, "reader EOF")
 			closeDone := make(chan error, 1)
 			go func() { closeDone <- conn.Close() }()
-			waitSignal(transport.closing, "Close deadline reset")
-			// In the broken implementation Close completes while EOF is undecided.
-			// A synchronized Close waits until the read result has been committed.
-			timer := time.NewTimer(50 * time.Millisecond)
-			var closed bool
-			select {
-			case err := <-closeDone:
-				if err != nil {
-					t.Error(err)
-				}
-				closed = true
-			case <-timer.C:
+			// Close interrupts the pending read instead of waiting for it.
+			if err := waitResult(closeDone, "Close completion"); err != nil {
+				t.Fatal(err)
 			}
-			timer.Stop()
+			waitSignal(transport.closed, "transport close")
 			release()
 			if err := waitResult(readDone, "reader completion"); !errors.Is(err, io.EOF) {
 				t.Fatalf("read = %v", err)
 			}
-			if !closed {
-				if err := waitResult(closeDone, "Close completion"); err != nil {
-					t.Fatal(err)
-				}
+			if _, found, _ := client.pool.Take(); found {
+				t.Fatal("session with an undecided read was pooled")
 			}
-			pooled, found, _ := client.pool.Take()
-			if !found || pooled != session {
-				t.Fatalf("EOF left session unavailable, state=%v", reuse.State(session.state.Load()))
-			}
-			pooled.Close()
 		})
 	}
 }

@@ -22,7 +22,7 @@ func TestServerReuseCloseAfterCompletion(t *testing.T) { //nolint:paralleltest /
 	writer := &reuseCloseWriter{entered: make(chan struct{}), resume: make(chan struct{})}
 	conn := &serverReuseConn[struct{}]{
 		Conn:         tunnel,
-		session:      &serverReuseSession[struct{}]{Conn: tunnel, writer: writer, transport: &eof.TrackingReader{}},
+		session:      &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, writer: writer, transport: &eof.TrackingReader{}},
 		replyWritten: true,
 		completion:   make(chan struct{}),
 	}
@@ -65,7 +65,7 @@ func TestServerReuseConcurrentCloseAfterCompletion(t *testing.T) { //nolint:para
 		writer := &reuseCloseWriter{entered: make(chan struct{}), resume: make(chan struct{}), err: writeErr}
 		conn := &serverReuseConn[struct{}]{
 			Conn:         tunnel,
-			session:      &serverReuseSession[struct{}]{Conn: tunnel, writer: writer, transport: &eof.TrackingReader{}},
+			session:      &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, writer: writer, transport: &eof.TrackingReader{}},
 			replyWritten: true,
 			completion:   make(chan struct{}),
 		}
@@ -100,7 +100,7 @@ func TestServerReuseCloseInterruptsBlockedWrite(t *testing.T) {
 		writer := &reuseCloseWriter{entered: make(chan struct{}), closed: tunnel.closed}
 		conn := &serverReuseConn[struct{}]{
 			Conn:         tunnel,
-			session:      &serverReuseSession[struct{}]{Conn: tunnel, writer: writer, transport: &eof.TrackingReader{}},
+			session:      &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, writer: writer, transport: &eof.TrackingReader{}},
 			replyWritten: true,
 			completion:   make(chan struct{}),
 		}
@@ -167,7 +167,7 @@ func TestServerReuseCloseDuringMetadataRead(t *testing.T) {
 	tunnel := &reuseCloseTunnel{closed: make(chan struct{})}
 	conn := &serverReuseConn[struct{}]{
 		Conn:         tunnel,
-		session:      &serverReuseSession[struct{}]{Conn: tunnel, transport: &eof.TrackingReader{}},
+		session:      &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, transport: &eof.TrackingReader{}},
 		replyWritten: true,
 		writeClosed:  true,
 		completion:   make(chan struct{}),
@@ -195,7 +195,7 @@ func TestServerReuseCloseInterruptsBlockedCloseWrite(t *testing.T) {
 	writer := &reuseCloseWriter{entered: make(chan struct{}), closed: tunnel.closed}
 	conn := &serverReuseConn[struct{}]{
 		Conn:         tunnel,
-		session:      &serverReuseSession[struct{}]{Conn: tunnel, writer: writer, transport: &eof.TrackingReader{}},
+		session:      &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, writer: writer, transport: &eof.TrackingReader{}},
 		replyWritten: true,
 		completion:   make(chan struct{}),
 	}
@@ -219,7 +219,7 @@ func TestServerReuseWritesAfterClose(t *testing.T) {
 	tunnel := &reuseCloseTunnel{closed: make(chan struct{})}
 	conn := &serverReuseConn[struct{}]{
 		Conn:         tunnel,
-		session:      &serverReuseSession[struct{}]{Conn: tunnel, transport: &eof.TrackingReader{}},
+		session:      &serverReuseSession[struct{}]{Conn: &reuse.Conn{Conn: tunnel}, transport: &eof.TrackingReader{}},
 		replyWritten: true,
 		writeClosed:  true,
 		completion:   make(chan struct{}),
