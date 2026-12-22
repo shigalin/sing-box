@@ -228,7 +228,7 @@ func testHTTPForwardRouteChange(t *testing.T, changeMode bool) {
 				RuleAction: option.RuleAction{
 					Action: C.RuleActionTypeRoute,
 					RouteOptions: option.RouteActionOptions{
-						Outbound: outbound,
+						Outbound: option.OutboundReference{Tag: outbound},
 						RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{
 							OverridePort: uint16(origin.Listener.Addr().(*net.TCPAddr).Port),
 						},
@@ -481,7 +481,7 @@ func TestHTTPForwardHTTPSCertificateStore(t *testing.T) {
 					RuleAction: option.RuleAction{
 						Action: C.RuleActionTypeRoute,
 						RouteOptions: option.RouteActionOptions{
-							Outbound: "direct",
+							Outbound: option.OutboundReference{Tag: "direct"},
 							RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{
 								OverrideAddress: originAddr.IP.String(),
 								OverridePort:    originPort,

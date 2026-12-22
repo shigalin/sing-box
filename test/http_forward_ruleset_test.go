@@ -114,7 +114,7 @@ func TestHTTPForwardRuleSetReload(t *testing.T) {
 					RuleAction: option.RuleAction{
 						Action: C.RuleActionTypeRoute,
 						RouteOptions: option.RouteActionOptions{
-							Outbound:                     "direct",
+							Outbound:                     option.OutboundReference{Tag: "direct"},
 							RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{OverridePort: uint16(firstPort)},
 						},
 					},
