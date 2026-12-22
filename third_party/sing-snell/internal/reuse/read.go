@@ -15,18 +15,19 @@ type ReadState struct {
 	EOF        bool
 	failed     bool
 
-	access sync.Mutex
-	watch  *watch
+	access  sync.Mutex
+	watch   *watch
+	handoff func(err error)
 }
 
 func (s *ReadState) Begin() error {
 	s.readAccess.Lock()
 	if s.closed.Load() {
-		s.readAccess.Unlock()
+		s.release()
 		return net.ErrClosed
 	}
 	if s.EOF {
-		s.readAccess.Unlock()
+		s.release()
 		return io.EOF
 	}
 	return nil
@@ -37,7 +38,29 @@ func (s *ReadState) End(err error) {
 		s.EOF = errors.Is(err, io.EOF)
 		s.failed = !s.EOF
 	}
+	s.release()
+}
+
+func (s *ReadState) release() {
+	err := s.result()
+	s.access.Lock()
+	handoff := s.handoff
+	s.handoff = nil
 	s.readAccess.Unlock()
+	s.access.Unlock()
+	if handoff != nil {
+		handoff(err)
+	}
+}
+
+func (s *ReadState) result() error {
+	if s.EOF {
+		return io.EOF
+	}
+	if s.failed {
+		return net.ErrClosed
+	}
+	return nil
 }
 
 func (s *ReadState) NotifyClose(transport *Conn, reader RecordReader, callback func()) {
@@ -77,10 +100,16 @@ func (s *ReadState) drain(transport *Conn, reader RecordReader) {
 			return
 		}
 		record.Release()
+		if s.closed.Load() {
+			s.End(nil)
+			return
+		}
 	}
 }
 
-func (s *ReadState) Finish() bool {
+// Finish rejects further reads. An active read is left running, use Handoff or Wait
+// before reading from the session again.
+func (s *ReadState) Finish() (ended bool, reusable bool) {
 	s.access.Lock()
 	s.closed.Store(true)
 	if s.watch != nil {
@@ -88,8 +117,32 @@ func (s *ReadState) Finish() bool {
 	}
 	s.access.Unlock()
 	if !s.readAccess.TryLock() {
-		return false
+		return false, true
 	}
 	defer s.readAccess.Unlock()
-	return !s.failed
+	return s.EOF, !s.failed
+}
+
+// Handoff passes the session to drain. If a read is active, drain runs before it returns.
+func (s *ReadState) Handoff(drain func(err error)) {
+	s.access.Lock()
+	if !s.readAccess.TryLock() {
+		s.handoff = drain
+		s.access.Unlock()
+		return
+	}
+	err := s.result()
+	s.readAccess.Unlock()
+	s.access.Unlock()
+	if err != nil {
+		drain(err)
+	} else {
+		go drain(nil)
+	}
+}
+
+func (s *ReadState) Wait() error {
+	s.readAccess.Lock()
+	defer s.readAccess.Unlock()
+	return s.result()
 }

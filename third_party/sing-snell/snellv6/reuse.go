@@ -158,7 +158,7 @@ func (s *reuseSession) Close() error {
 	return s.Conn.Close()
 }
 
-func (s *reuseSession) startDrain() {
+func (s *reuseSession) startDrain(readState *reuse.ReadState) {
 	if !s.state.CompareAndSwap(uint32(reuse.StateActive), uint32(reuse.StateWaiting)) {
 		if reuse.State(s.state.Load()) != reuse.StateClosed {
 			s.Close()
@@ -168,14 +168,17 @@ func (s *reuseSession) startDrain() {
 	if !s.client.pool.MoveToPool(s, reuse.StateWaiting, true) {
 		return
 	}
-	go s.drain()
+	readState.Handoff(s.drain)
 }
 
-func (s *reuseSession) drain() {
+func (s *reuseSession) drain(err error) {
 	defer s.client.pool.DrainDone()
 	var discarded int
 	for {
-		record, err := s.reader.NextRecord()
+		var record *buf.Buffer
+		if err == nil {
+			record, err = s.reader.NextRecord()
+		}
 		if errors.Is(err, io.EOF) {
 			s.transport.Ready(&s.state, reuse.StateWaiting)
 			return
@@ -427,7 +430,8 @@ func (c *reuseConn) closeWriteLocked() error {
 func (c *reuseConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		if !c.readState.Finish() || !c.replyRead.Load() {
+		ended, reusable := c.readState.Finish()
+		if !reusable || !c.replyRead.Load() {
 			c.session.Release(false)
 			return
 		}
@@ -451,7 +455,7 @@ func (c *reuseConn) Close() error {
 			c.session.Release(false)
 			return
 		}
-		if c.readState.EOF {
+		if ended {
 			c.session.Release(true)
 			return
 		}
@@ -459,7 +463,9 @@ func (c *reuseConn) Close() error {
 			c.session.Close()
 			return
 		}
-		c.session.startDrain()
+		// Surge 6.7.0 (11520): SNConnectorV4::readServerEOFIfNotInReadState: starts waiting-state EOF
+		// reads when _socketReadActionCounter is 0.
+		c.session.startDrain(&c.readState)
 	})
 	return c.closeErr
 }
@@ -673,7 +679,8 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 		if serverConn.aborted.Load() {
 			return nil
 		}
-		if !serverConn.readState.EOF {
+		err = serverConn.readState.Wait()
+		if !errors.Is(err, io.EOF) {
 			// snell-server v6.0.0b4: after writing the EOF packet, FUN_00141bc0 keeps
 			// consuming client records (forwarding them into the still writable
 			// outgoing socket) until the zero chunk reaches FUN_001419e0 ->
@@ -681,7 +688,7 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 			// next record is parsed as a request. The handler has already released
 			// the upstream, so discard instead, capped like the client waiting state.
 			var discarded int
-			for {
+			for err == nil {
 				var drainRecord *buf.Buffer
 				drainRecord, err = s.reader.NextRecord()
 				if err != nil {
@@ -976,9 +983,12 @@ func (c *serverReuseConn[U]) HandshakeFailure(err error) error {
 func (c *serverReuseConn[U]) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		// A request stream that failed or is still being read cannot be drained
-		// or reused, even if the response direction already sent its zero chunk.
-		if !c.readState.Finish() || c.session.transport.Reached() {
+		// A request stream that failed cannot be drained or reused, even if the
+		// response direction already sent its zero chunk. The handler may close this
+		// side while its peer copy is still reading; onClose owns completion and runs
+		// only after both copy directions exit.
+		_, reusable := c.readState.Finish()
+		if !reusable || c.session.transport.Reached() {
 			c.aborted.Store(true)
 			c.closeErr = c.session.Conn.Close()
 			return

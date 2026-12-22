@@ -1,4 +1,4 @@
-Source: github.com/sagernet/sing-snell v0.0.0-20261221041426-c84923fb9d52.
+Source: github.com/sagernet/sing-snell v0.0.0-20261222102955-6be4ed9421fb.
 
 snellv5/server.go and snellv6/server.go guard the MultiService user map with a lock: UpdateUsers replaces the map under it and authentication reads under it, so users can be updated while connections are served. UpdateUsers also accepts an empty list, which rejects every user, as the other updatable inbounds do. Remove this copy and both root/test replacements when upstream provides equivalent synchronization.
 
@@ -26,7 +26,7 @@ preserves valid datagrams and rejects oversized datagrams before a truncated
 prefix can be forwarded. Record writers preflight their input before changing
 cipher state. The v5/v6 server batch writers filter invalid responses before
 passing the remaining datagrams to the record writers. snellv4/record.go,
-snellv5/record.go and snellv6/record.go match upstream c84923f, and
+snellv5/record.go and snellv6/record.go match upstream 6be4ed9, and
 snellv6/shaped.go differs from it only by the FrontHeadroom lock and the
 headroom fallback below: the packet record writers drop only the oversized
 datagrams of a batch, send the rest and report N.ErrPacketTooBig.
@@ -103,14 +103,16 @@ vectorised writes, CloseWrite and handshake error replies cannot start network
 I/O on the old logical connection. Regressions cover metadata contention,
 blocked data/EOF writes and writes after the transport is reusable.
 
-Read state, close notification and the idle watch follow upstream c84923f.
-Close no longer waits for a pending read or lets it finish draining: a read
-still in progress ends the tunnel, on the client and the server, so a peer that
-never ends its request cannot hold the connection. This replaces the fork's own
-read handoff. snellv5/reuse_notify_test.go and snellv6/reuse_notify_test.go
-cover the server side.
+Read state, close notification and the idle watch follow upstream 6be4ed9.
+Close does not wait for a pending read. Once the response has been completed,
+the server leaves the read to Serve, which takes the next request only if this
+one ends with a zero chunk; before that, Close still ends the tunnel. The client
+hands its session to the pool when the pending read finishes. A peer that never
+ends its request therefore keeps a completed tunnel open, as upstream does.
+snellv5/reuse_notify_test.go and snellv6/reuse_notify_test.go cover the server
+side, TestReuseEOFConcurrentCloseHandoff the clients.
 
-Upstream c84923f does not track transport EOF in its v5/v6 server reuse paths.
+Upstream 6be4ed9 does not track transport EOF in its v5/v6 server reuse paths.
 This fork keeps transport EOF separate
 from a logical zero chunk. A truncated or failed request still closes the
 transport, and a healthy request can complete its write and drain before the

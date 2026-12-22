@@ -529,8 +529,8 @@ func TestReuseConcurrentFirstWriteMetadata(t *testing.T) {
 	workers.Wait()
 }
 
-// Block errors.Is while the read result is undecided. Close must not pool the
-// session then: the reader may still be consuming the shared transport.
+// Block errors.Is while the read result is undecided. Close must not make the
+// session available then, but must keep it for the read to hand over.
 type handoffEOF struct {
 	entered, resume chan struct{}
 	once            sync.Once
@@ -612,18 +612,22 @@ func TestReuseEOFConcurrentCloseHandoff(t *testing.T) {
 			waitSignal(gate.entered, "reader EOF")
 			closeDone := make(chan error, 1)
 			go func() { closeDone <- conn.Close() }()
-			// Close interrupts the pending read instead of waiting for it.
+			// Close leaves the pending read running instead of waiting for it.
 			if err := waitResult(closeDone, "Close completion"); err != nil {
 				t.Fatal(err)
 			}
-			waitSignal(transport.closed, "transport close")
+			if _, found, _ := client.pool.Take(); found {
+				t.Fatal("session with an undecided read is available")
+			}
 			release()
 			if err := waitResult(readDone, "reader completion"); !errors.Is(err, io.EOF) {
 				t.Fatalf("read = %v", err)
 			}
-			if _, found, _ := client.pool.Take(); found {
-				t.Fatal("session with an undecided read was pooled")
+			pooled, found, _ := client.pool.Take()
+			if !found || pooled != session {
+				t.Fatalf("EOF left session unavailable, state=%v", reuse.State(session.state.Load()))
 			}
+			pooled.Close()
 		})
 	}
 }
