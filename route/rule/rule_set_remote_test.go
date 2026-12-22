@@ -26,7 +26,7 @@ func TestRemoteRuleSetCloseReleasesDedicatedTransport(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), outbound.NewManager(nil, nil, ""))
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), outbound.NewManager(nil, nil, option.OutboundReference{Tag: ""}))
 	logger := log.NewNOPFactory().Logger()
 	clients := httpclient.NewManager(ctx, logger, nil, "")
 	ctx = service.ContextWith[adapter.HTTPClientManager](ctx, clients)
@@ -42,7 +42,7 @@ func TestRemoteRuleSetCloseReleasesDedicatedTransport(t *testing.T) {
 			InitialPath: tmpFile,
 			HTTPClient: &option.HTTPClientOptions{
 				DialerOptions: option.DialerOptions{
-					Detour: "ruleset-out",
+					Detour: option.OutboundReference{Tag: "ruleset-out"},
 				},
 			},
 		},

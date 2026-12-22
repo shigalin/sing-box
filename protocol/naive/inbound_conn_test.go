@@ -56,7 +56,7 @@ func TestNaiveH2ConnCloseUnblocksStalledWrite(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pw.Close()
 
-	wrapper := v2rayhttp.NewHTTP2Wrapper(&naiveH2Conn{
+	wrapper := v2rayhttp.NewHTTP2Wrapper(t.Context(), &naiveH2Conn{
 		reader:     pr,
 		writer:     rw,
 		flusher:    rw,
