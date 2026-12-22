@@ -46,7 +46,7 @@ func (p *testProvider) Start(stage adapter.StartStage, scope *adapter.Scope) err
 }
 
 func TestInboundCertificateProvider(t *testing.T) {
-	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), outbound.NewManager(nil, nil, ""))
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), outbound.NewManager(nil, nil, option.OutboundReference{Tag: ""}))
 	logger := log.NewNOPFactory().Logger()
 	clients := httpclient.NewManager(ctx, logger, nil, "")
 	// Each inline provider resolves a private transport, just like ACME.
@@ -60,7 +60,7 @@ func TestInboundCertificateProvider(t *testing.T) {
 	certificate.Register(registry, "test", func(ctx context.Context, logger log.ContextLogger, tag string, p *testProvider) (adapter.CertificateProviderService, error) {
 		if tag == "" {
 			var client option.HTTPClientOptions
-			client.Detour = "provider-out"
+			client.Detour = option.OutboundReference{Tag: "provider-out"}
 			if _, err := clients.ResolveTransport(ctx, logger, client); err != nil {
 				return nil, err
 			}

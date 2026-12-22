@@ -134,7 +134,7 @@ func TestDirectUDPOverridePort(t *testing.T) {
 			rules = append(rules, udpRule(option.RuleAction{
 				Action: C.RuleActionTypeRoute,
 				RouteOptions: option.RouteActionOptions{
-					Outbound: "direct",
+					Outbound: option.OutboundReference{Tag: "direct"},
 					RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{
 						OverrideAddress:           testCase.overrideHost,
 						OverridePort:              uint16(echo.Port),
