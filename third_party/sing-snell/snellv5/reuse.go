@@ -114,7 +114,8 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 		if serverConn.aborted.Load() {
 			return nil
 		}
-		if !serverConn.readState.EOF {
+		err = serverConn.readState.Wait()
+		if !errors.Is(err, io.EOF) {
 			// snell-server v5.0.1: after writing the EOF packet, FUN_0013f630 keeps
 			// consuming client records (forwarding them into the still writable
 			// outgoing socket) until the zero chunk reaches FUN_0013f500 ->
@@ -122,7 +123,7 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 			// next record is parsed as a request. The handler has already released
 			// the upstream, so discard instead, capped like the client waiting state.
 			var discarded int
-			for {
+			for err == nil {
 				var drainRecord *buf.Buffer
 				drainRecord, err = s.reader.NextRecord()
 				if err != nil {
@@ -474,9 +475,12 @@ func (c *serverReuseConn[U]) HandshakeFailure(err error) error {
 func (c *serverReuseConn[U]) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		// A request stream that failed or is still being read cannot be drained
-		// or reused, even if the response direction already sent its zero chunk.
-		if !c.readState.Finish() || c.session.transport.Reached() {
+		// A request stream that failed cannot be drained or reused, even if the
+		// response direction already sent its zero chunk. The handler may close this
+		// side while its peer copy is still reading; onClose owns completion and runs
+		// only after both copy directions exit.
+		_, reusable := c.readState.Finish()
+		if !reusable || c.session.transport.Reached() {
 			c.aborted.Store(true)
 			c.closeErr = c.session.Conn.Close()
 			return

@@ -154,7 +154,7 @@ func (s *reuseSession) Close() error {
 	return s.Conn.Close()
 }
 
-func (s *reuseSession) startDrain() {
+func (s *reuseSession) startDrain(readState *reuse.ReadState) {
 	if !s.state.CompareAndSwap(uint32(reuse.StateActive), uint32(reuse.StateWaiting)) {
 		if reuse.State(s.state.Load()) != reuse.StateClosed {
 			s.Close()
@@ -164,14 +164,17 @@ func (s *reuseSession) startDrain() {
 	if !s.client.pool.MoveToPool(s, reuse.StateWaiting, true) {
 		return
 	}
-	go s.drain()
+	readState.Handoff(s.drain)
 }
 
-func (s *reuseSession) drain() {
+func (s *reuseSession) drain(err error) {
 	defer s.client.pool.DrainDone()
 	var discarded int
 	for {
-		record, err := s.reader.NextRecord()
+		var record *buf.Buffer
+		if err == nil {
+			record, err = s.reader.NextRecord()
+		}
 		if errors.Is(err, io.EOF) {
 			s.transport.Ready(&s.state, reuse.StateWaiting)
 			return
@@ -416,7 +419,8 @@ func (c *reuseConn) closeWriteLocked() error {
 func (c *reuseConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		if !c.readState.Finish() || !c.replyRead.Load() {
+		ended, reusable := c.readState.Finish()
+		if !reusable || !c.replyRead.Load() {
 			c.session.Release(false)
 			return
 		}
@@ -440,7 +444,7 @@ func (c *reuseConn) Close() error {
 			c.session.Release(false)
 			return
 		}
-		if c.readState.EOF {
+		if ended {
 			c.session.Release(true)
 			return
 		}
@@ -448,7 +452,9 @@ func (c *reuseConn) Close() error {
 			c.session.Close()
 			return
 		}
-		c.session.startDrain()
+		// Surge 6.7.0 (11520): SNConnectorV4::readServerEOFIfNotInReadState: starts waiting-state EOF
+		// reads when _socketReadActionCounter is 0.
+		c.session.startDrain(&c.readState)
 	})
 	return c.closeErr
 }
