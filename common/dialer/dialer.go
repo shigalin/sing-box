@@ -43,19 +43,20 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 		dialer N.Dialer
 		err    error
 	)
-	hasDetour := dialOptions.Detour != "" || options.DefaultOutbound
-	if dialOptions.Detour != "" {
+	hasDetour := dialOptions.Detour.Tag != "" || options.DefaultOutbound
+	if hasDetour {
 		outboundManager := service.FromContext[adapter.OutboundManager](options.Context)
 		if outboundManager == nil {
 			return nil, E.New("missing outbound manager")
 		}
-		dialer = NewDetour(outboundManager, dialOptions.Detour, options.DisableEmptyDirectCheck)
-	} else if options.DefaultOutbound {
-		outboundManager := service.FromContext[adapter.OutboundManager](options.Context)
-		if outboundManager == nil {
-			return nil, E.New("missing outbound manager")
+		if dialOptions.Detour.Tag != "" {
+			dialer, err = NewDetour(outboundManager, dialOptions.Detour, options.DisableEmptyDirectCheck)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			dialer = NewDefaultOutboundDetour(outboundManager)
 		}
-		dialer = NewDefaultOutboundDetour(outboundManager)
 	} else {
 		dialer, err = NewDefault(options.Context, dialOptions)
 		if err != nil {
@@ -92,7 +93,7 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 		dialer = NewResolveDialer(
 			options.Context,
 			dialer,
-			dialOptions.Detour == "" && !dialOptions.TCPFastOpen,
+			dialOptions.Detour.Tag == "" && !dialOptions.TCPFastOpen,
 			server,
 			dnsQueryOptions,
 			time.Duration(dialOptions.FallbackDelay),
@@ -120,16 +121,17 @@ func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolv
 		}
 		dnsQueryOptions := defaultOptions.DomainResolveOptions
 		dnsQueryOptions.Transport = transport
+		dnsQueryOptions.DisableReverseMapping = true
 		return dnsQueryOptions, nil
 	}
 	if len(dnsTransport.Transports()) < 2 {
-		return adapter.DNSQueryOptions{Transport: dnsTransport.Default()}, nil
+		return adapter.DNSQueryOptions{Transport: dnsTransport.Default(), DisableReverseMapping: true}, nil
 	}
 	if newDialer {
 		return adapter.DNSQueryOptions{}, E.New("missing domain resolver for domain server address")
 	}
 	deprecated.Report(ctx, deprecated.OptionMissingDomainResolver)
-	return adapter.DNSQueryOptions{}, nil
+	return adapter.DNSQueryOptions{DisableReverseMapping: true}, nil
 }
 
 func domainResolveQueryOptions(domainResolver *option.DomainResolveOptions) adapter.DNSQueryOptions {
@@ -140,18 +142,14 @@ func domainResolveQueryOptions(domainResolver *option.DomainResolveOptions) adap
 		DisableOptimisticCache: domainResolver.DisableOptimisticCache,
 		RewriteTTL:             domainResolver.RewriteTTL,
 		ClientSubnet:           domainResolver.ClientSubnet.Build(netip.Prefix{}),
+		DisableReverseMapping:  true,
 	}
 }
 
-type ParallelInterfaceDialer interface {
-	N.Dialer
-	DialParallelInterface(ctx context.Context, network string, destination M.Socksaddr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.Conn, error)
-	ListenSerialInterfacePacket(ctx context.Context, destination M.Socksaddr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, error)
-}
-
 type ParallelNetworkDialer interface {
-	DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.Conn, error)
-	ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, netip.Addr, error)
+	N.Dialer
+	DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, fallbackDelay time.Duration) (net.Conn, error)
+	ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy) (net.PacketConn, netip.Addr, error)
 }
 
 type PacketDialerWithDestination interface {

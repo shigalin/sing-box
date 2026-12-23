@@ -5,10 +5,14 @@ package tailssh
 import (
 	"os"
 	"syscall"
+	"time"
 )
+
+const hupEscalation = 5 * time.Second
 
 type Shell struct {
 	master *os.File
+	stderr *os.File
 	waiter *ProcessWaiter
 	isPty  bool
 }
@@ -26,18 +30,23 @@ func OpenPtyShell(shell string, args, env []string, dir string, uid, gid int, gr
 }
 
 func OpenSocketpairShell(shell string, args, env []string, dir string, uid, gid int, groups []int) (*Shell, error) {
-	master, process, err := StartSocketpairProcess(shell, args, env, dir, uid, gid, groups)
+	master, stderr, process, err := StartSocketpairProcess(shell, args, env, dir, uid, gid, groups)
 	if err != nil {
 		return nil, err
 	}
 	return &Shell{
 		master: master,
+		stderr: stderr,
 		waiter: NewProcessWaiter(process),
 	}, nil
 }
 
 func (s *Shell) MasterFD() int {
 	return int(s.master.Fd())
+}
+
+func (s *Shell) Stderr() *os.File {
+	return s.stderr
 }
 
 func (s *Shell) IsPty() bool {
@@ -63,6 +72,13 @@ func (s *Shell) Signal(sig int) error {
 	return s.waiter.Signal(sig)
 }
 
+func (s *Shell) Kill() error {
+	if s.waiter.Exited() {
+		return nil
+	}
+	return syscall.Kill(-s.waiter.Pid(), syscall.SIGKILL)
+}
+
 func (s *Shell) CloseWrite() error {
 	if s.isPty {
 		// A pty has no half-close; stdin EOF is delivered via the line discipline.
@@ -81,8 +97,18 @@ func (s *Shell) Close() error {
 	// Skip the kill once the child has been reaped: its PID may already have been
 	// reused, and Kill(-pid) would then signal an unrelated process group.
 	if !s.waiter.Exited() {
-		syscall.Kill(-s.waiter.Pid(), syscall.SIGKILL)
+		pid := s.waiter.Pid()
+		syscall.Kill(-pid, syscall.SIGHUP)
+		go func() {
+			select {
+			case <-s.waiter.done:
+			case <-time.After(hupEscalation):
+				syscall.Kill(-pid, syscall.SIGKILL)
+			}
+		}()
 	}
-	s.master.Close()
-	return nil
+	if s.stderr != nil {
+		s.stderr.Close()
+	}
+	return s.master.Close()
 }

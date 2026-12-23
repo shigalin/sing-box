@@ -103,7 +103,7 @@ func testShadowTLSUpdateUsers(t *testing.T, serverVersion int, clientVersion int
 					Options: &option.SnellOutboundOptions{
 						Version: clientVersion,
 						AbstractSnellOutboundOptions: option.AbstractSnellOutboundOptions{
-							DialerOptions: option.DialerOptions{Detour: "shadowtls-out"},
+							DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "shadowtls-out"}},
 							ServerOptions: serverAddress(),
 							PSK:           snellUpdatePSK,
 							Reuse:         reuse,

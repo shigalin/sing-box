@@ -61,8 +61,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		handshakeForServerName = make(map[string]shadowtls.HandshakeConfig)
 		if options.HandshakeForServerName != nil {
 			for _, entry := range options.HandshakeForServerName.Entries() {
-				if entry.Value.Detour != "" {
-					inbound.references = append(inbound.references, entry.Value.Detour)
+				if entry.Value.Detour.Tag != "" {
+					inbound.references = append(inbound.references, entry.Value.Detour.Tag)
 				}
 				handshakeDialer, err := dialer.New(ctx, entry.Value.DialerOptions, entry.Value.ServerIsDomain())
 				if err != nil {
@@ -83,8 +83,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	if options.Handshake.Detour != "" {
-		inbound.references = append(inbound.references, options.Handshake.Detour)
+	if options.Handshake.Detour.Tag != "" {
+		inbound.references = append(inbound.references, options.Handshake.Detour.Tag)
 	}
 	serviceConfig := shadowtls.ServiceConfig{
 		Version:  options.Version,
@@ -182,11 +182,12 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 		metadata.User = userName
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
+		metadata.User = adapter.ContextFrom(ctx).User
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	}
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (h *Inbound) References() []string {
-	return h.references
+func (h *Inbound) References() ([]string, []string) {
+	return h.references, nil
 }

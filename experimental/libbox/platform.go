@@ -7,28 +7,44 @@ type PlatformInterface interface {
 	UsePlatformAutoDetectInterfaceControl() bool
 	AutoDetectInterfaceControl(fd int32) error
 	OpenTun(options TunOptions) (int32, error)
-	FindConnectionOwner(ipProtocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32) (*ConnectionOwner, error)
+	FindConnectionOwner(ipProtocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32) (ConnectionOwner, error)
 	StartDefaultInterfaceMonitor(listener InterfaceUpdateListener) error
 	CloseDefaultInterfaceMonitor(listener InterfaceUpdateListener) error
-	GetInterfaces() (NetworkInterfaceIterator, error)
+	GetInterfaces() ([]NetworkInterface, error)
 	UnderNetworkExtension() bool
+	UnderAppStore() bool
 	IncludeAllNetworks() bool
-	ReadWIFIState() *WIFIState
+	ReadWIFIState() WIFIState
 	ClearDNSCache()
-	SendNotification(notification *Notification) error
+	SendNotification(notification Notification) error
 	CancelNotification(identifier string, typeID int32) error
 	StartNeighborMonitor(listener NeighborUpdateListener) error
 	CloseNeighborMonitor(listener NeighborUpdateListener) error
 	RegisterMyInterface(name string)
 	UsePlatformShell() bool
 	CheckPlatformShell() error
-	OpenShellSession(user *PlatformUser, command string, environ StringIterator, term string, rows int32, cols int32) (ShellSession, error)
-	LookupUser(username string) (*PlatformUser, error)
+	OpenShellSession(user PlatformUser, command string, environ []string, term string, rows int32, cols int32) (ShellSession, error)
+	LookupUser(username string) (PlatformUser, error)
 	LookupSFTPServer() (string, error)
 	ReadSystemSSHHostKey() (string, error)
 	TailscaleHostname() string
 	UsePlatformBridge() bool
-	CreateBridge(options *BridgeOptions) (BridgeSession, error)
+	CreateBridge(options BridgeOptions) (BridgeSession, error)
+	UsePlatformAutoRedirect() bool
+	CreateAutoRedirect(options []byte, handler AutoRedirectHandler) (AutoRedirectSession, error)
+}
+
+type AutoRedirectHandler interface {
+	JudgeFlowFileDescriptor() (int32, error)
+	RedirectListenerFileDescriptor() (int32, error)
+	RedirectPacketFileDescriptor() (int32, error)
+	RouteAddressSetFileDescriptor() (int32, error)
+	WriteLog(level int32, message string)
+}
+
+type AutoRedirectSession interface {
+	Close() error
+	UpdateRouteAddressSet() error
 }
 
 type BridgeOptions struct {
@@ -55,35 +71,19 @@ type PlatformUser struct {
 	Gid      int32
 	HomeDir  string
 	Shell    string
-
-	groups []int32
-}
-
-func (u *PlatformUser) SetGroups(groups Int32Iterator) {
-	u.groups = iteratorToArray[int32](groups)
-}
-
-func (u *PlatformUser) Groups() Int32Iterator {
-	return newIterator(u.groups)
+	Groups   []int32
 }
 
 type NeighborUpdateListener interface {
-	UpdateNeighborTable(entries NeighborEntryIterator)
+	UpdateNeighborTable(entries []NeighborEntry)
 }
 
 type ConnectionOwner struct {
 	UserId              int32
 	UserName            string
 	ProcessPath         string
-	androidPackageNames []string
-}
-
-func (c *ConnectionOwner) SetAndroidPackageNames(names StringIterator) {
-	c.androidPackageNames = iteratorToArray[string](names)
-}
-
-func (c *ConnectionOwner) AndroidPackageNames() StringIterator {
-	return newIterator(c.androidPackageNames)
+	ProcessPaths        []string
+	AndroidPackageNames []string
 }
 
 type InterfaceUpdateListener interface {
@@ -99,30 +99,21 @@ const (
 )
 
 type NetworkInterface struct {
-	Index     int32
-	MTU       int32
-	Name      string
-	Addresses StringIterator
-	Flags     int32
-
-	Type      int32
-	DNSServer StringIterator
-	Gateway   StringIterator
-	Metered   bool
+	Index           int32
+	MTU             int32
+	Name            string
+	Addresses       []string
+	Flags           int32
+	Type            int32
+	DNSServer       []string
+	DNSSearchDomain []string
+	Gateway         []string
+	Metered         bool
 }
 
 type WIFIState struct {
 	SSID  string
 	BSSID string
-}
-
-func NewWIFIState(wifiSSID string, wifiBSSID string) *WIFIState {
-	return &WIFIState{wifiSSID, wifiBSSID}
-}
-
-type NetworkInterfaceIterator interface {
-	Next() *NetworkInterface
-	HasNext() bool
 }
 
 type Notification struct {
@@ -133,18 +124,4 @@ type Notification struct {
 	Subtitle   string
 	Body       string
 	OpenURL    string
-}
-
-type OnDemandRule interface {
-	Target() int32
-	DNSSearchDomainMatch() StringIterator
-	DNSServerAddressMatch() StringIterator
-	InterfaceTypeMatch() int32
-	SSIDMatch() StringIterator
-	ProbeURL() string
-}
-
-type OnDemandRuleIterator interface {
-	Next() OnDemandRule
-	HasNext() bool
 }

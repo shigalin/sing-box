@@ -1,4 +1,4 @@
-//go:build with_gvisor && windows
+//go:build with_tailscale && windows
 
 package tailssh
 
@@ -12,8 +12,8 @@ import (
 
 	gliderssh "github.com/sagernet/gliderssh"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/winutil"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/tailscale/util/winutil"
 
 	winio "github.com/tailscale/go-winio"
 	"golang.org/x/sys/windows"
@@ -85,6 +85,14 @@ func newAgentListener(localUser *adapter.PlatformUser) (net.Listener, error) {
 		return nil, E.Cause(err, "listen on agent pipe")
 	}
 	return listener, nil
+}
+
+func chownUserSocket(_ net.Listener, _ *adapter.PlatformUser) error {
+	return nil
+}
+
+func privilegedPortRestricted(_ systemUser) bool {
+	return false
 }
 
 func platformEnvironment(localUser *adapter.PlatformUser) []string {

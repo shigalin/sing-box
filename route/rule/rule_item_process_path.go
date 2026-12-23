@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -20,7 +21,7 @@ func NewProcessPathItem(processNameList []string) *ProcessPathItem {
 		processMap: make(map[string]bool),
 	}
 	for _, processName := range processNameList {
-		rule.processMap[processName] = true
+		rule.processMap[processMatchKey(processName)] = true
 	}
 	return rule
 }
@@ -29,15 +30,13 @@ func (r *ProcessPathItem) Match(metadata *adapter.InboundContext) bool {
 	if metadata.ProcessInfo == nil {
 		return false
 	}
-	if metadata.ProcessInfo.ProcessPath != "" && r.processMap[metadata.ProcessInfo.ProcessPath] {
+	if slices.ContainsFunc(metadata.ProcessInfo.ProcessPaths, func(processPath string) bool {
+		return r.processMap[processMatchKey(processPath)]
+	}) {
 		return true
 	}
 	if C.IsAndroid {
-		for _, packageName := range metadata.ProcessInfo.AndroidPackageNames {
-			if r.processMap[packageName] {
-				return true
-			}
-		}
+		return slices.ContainsFunc(metadata.ProcessInfo.PackageNames, func(packageName string) bool { return r.processMap[packageName] })
 	}
 	return false
 }

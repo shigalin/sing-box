@@ -110,6 +110,10 @@ func (p *linuxPlatformInterface) UnderNetworkExtension() bool {
 	return false
 }
 
+func (p *linuxPlatformInterface) UnderAppStore() bool {
+	return false
+}
+
 func (p *linuxPlatformInterface) NetworkExtensionIncludeAllNetworks() bool {
 	return false
 }
@@ -198,6 +202,14 @@ func (p *linuxPlatformInterface) UsePlatformBridge() bool {
 }
 
 func (p *linuxPlatformInterface) CreateBridge(options adapter.BridgeOptions) (adapter.BridgeSession, error) {
+	return nil, os.ErrInvalid
+}
+
+func (p *linuxPlatformInterface) UsePlatformAutoRedirect() bool {
+	return false
+}
+
+func (p *linuxPlatformInterface) CreateAutoRedirect(options adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
 	return nil, os.ErrInvalid
 }
 

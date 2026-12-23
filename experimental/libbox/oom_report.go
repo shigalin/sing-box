@@ -63,20 +63,24 @@ func OOMRecorderOptions(startedService *daemon.StartedService) oomkiller.Recorde
 			return formatLogEntries(startedService.SavedLog())
 		},
 		SnapshotCallback: func(directory string, prefix string) {
-			for _, name := range oomReportProfiles {
-				writeOOMProfile(filepath.Join(directory, prefix+"."+name+".pb"), name)
-			}
-			runtimeInfoPath := filepath.Join(directory, prefix+".runtime.json")
-			err := runtimeinfo.WriteFile(runtimeInfoPath)
-			if err == nil {
-				chownReport(runtimeInfoPath)
-			}
+			writeRuntimeSnapshot(directory, prefix+".")
 			copyConfigSnapshot(directory)
 			content := oomConnectionsContent(startedService)
 			if content != nil {
 				writeReportFile(directory, prefix+".connections.json", content)
 			}
 		},
+	}
+}
+
+func writeRuntimeSnapshot(directory string, prefix string) {
+	for _, name := range oomReportProfiles {
+		writeOOMProfile(filepath.Join(directory, prefix+name+".pb"), name)
+	}
+	runtimeInfoPath := filepath.Join(directory, prefix+"runtime.json")
+	err := runtimeinfo.WriteFile(runtimeInfoPath)
+	if err == nil {
+		chownReport(runtimeInfoPath)
 	}
 }
 
@@ -160,10 +164,10 @@ func buildOOMConnection(connection *trafficcontrol.TrackerMetadata) oomConnectio
 	}
 	var process string
 	if processInfo := metadata.ProcessInfo; processInfo != nil {
-		if processInfo.ProcessPath != "" {
-			process = processInfo.ProcessPath
-		} else if len(processInfo.AndroidPackageNames) > 0 {
-			process = processInfo.AndroidPackageNames[0]
+		if len(processInfo.ProcessPaths) > 0 {
+			process = processInfo.ProcessPaths[0]
+		} else if len(processInfo.PackageNames) > 0 {
+			process = processInfo.PackageNames[0]
 		}
 		if process == "" {
 			if processInfo.UserId != -1 {

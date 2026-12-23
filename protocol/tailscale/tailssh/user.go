@@ -1,26 +1,48 @@
-//go:build with_gvisor
+//go:build with_tailscale
 
 package tailssh
 
 import (
+	"errors"
+	"os/user"
+
 	"github.com/sagernet/sing-box/adapter"
+	tsssh "github.com/sagernet/sing-tailscale/tailssh"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
-func resolveLocalUser(platformInterface adapter.PlatformInterface, username string) (*adapter.PlatformUser, error) {
+type systemUser struct {
+	*adapter.PlatformUser
+}
+
+func (u systemUser) IsRoot() bool {
+	return u.Username == "root" || u.Uid == 0
+}
+
+func (u systemUser) SameAccount(other systemUser) bool {
+	return u.Username == other.Username && u.Uid == other.Uid && u.Gid == other.Gid
+}
+
+func (s *Server) lookupUser(username string) (systemUser, error) {
 	var (
-		localUser *adapter.PlatformUser
-		err       error
+		platformUser *adapter.PlatformUser
+		err          error
 	)
-	if platformInterface != nil && platformInterface.UsePlatformShell() {
-		localUser, err = platformInterface.LookupUser(username)
+	if s.platformInterface != nil && s.platformInterface.UsePlatformShell() {
+		platformUser, err = s.platformInterface.LookupUser(username)
 	} else {
-		localUser, err = resolveLocalUserNative(username)
+		platformUser, err = resolveLocalUserNative(s.serverCtx, username)
 	}
 	if err != nil {
-		return nil, err
+		_, nameMissing := errors.AsType[user.UnknownUserError](err)
+		_, uidMissing := errors.AsType[user.UnknownUserIdError](err)
+		if nameMissing || uidMissing {
+			err = E.Cause1(tsssh.ErrUserNotFound, err)
+		}
+		return systemUser{}, err
 	}
-	if localUser.Shell == "" {
-		localUser.Shell = defaultShell()
+	if platformUser.Shell == "" {
+		platformUser.Shell = defaultShell()
 	}
-	return localUser, nil
+	return systemUser{platformUser}, nil
 }

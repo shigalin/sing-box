@@ -1,8 +1,9 @@
-//go:build with_gvisor && windows
+//go:build with_tailscale && windows
 
 package tailssh
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"os/user"
@@ -11,7 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 )
 
-func resolveLocalUserNative(username string) (*adapter.PlatformUser, error) {
+func resolveLocalUserNative(_ context.Context, username string) (*adapter.PlatformUser, error) {
 	sysUser, err := user.Lookup(username)
 	if err != nil {
 		return nil, err
